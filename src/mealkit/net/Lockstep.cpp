@@ -1,5 +1,7 @@
 #include "mealkit/net/Lockstep.h"
 
+#include "mealkit/net/Secure.h"
+
 #include "mealkit/core/Compress.h"
 #include "mealkit/core/Hash.h"
 #include "mealkit/core/Log.h"
@@ -284,6 +286,8 @@ struct LockstepSession::Impl {
     RejectInfo rejectInfo;   // client: why we were rejected
     bool acceptOtherBuilds = false;
     NetConditions conditions;
+    bool encrypt = true;      // direct UDP only (host/join); Steam, EOS and other transports given to hostWith/joinWith are left as they are
+    std::string roomSecret;   // mixed into the encrypted handshake; empty = open room
     AutoDelay autoDelay;
     f64 lastDelayCheck = 0.0, lastDelayChange = 0.0;
     bool delayChangePending = false; // host: the delay change command sent hasn't executed yet
@@ -1848,6 +1852,9 @@ const RejectInfo& LockstepSession::rejectInfo() const { return m->rejectInfo; }
 u64 LockstepSession::contentHash() const { return m->contentHash; }
 void LockstepSession::setAcceptOtherBuilds(bool accept) { m->acceptOtherBuilds = accept; }
 void LockstepSession::setConditions(const NetConditions& conditions) { m->conditions = conditions; }
+void LockstepSession::setEncryption(bool enabled) { m->encrypt = enabled; }
+bool LockstepSession::encryption() const { return m->encrypt; }
+void LockstepSession::setRoomSecret(const std::string& secret) { m->roomSecret = secret; }
 void LockstepSession::setAutoDelay(const AutoDelay& autoDelay) { m->autoDelay = autoDelay; }
 bool LockstepSession::requestInputDelay(u32 ticks) { return m->queueDelay(ticks); }
 
@@ -1907,6 +1914,7 @@ bool LockstepSession::host(u16 port, u32 maxPlayers, u32 inputDelay, bool loopba
     auto udp = std::make_unique<UdpTransport>();
     if (!udp->open(port, loopbackOnly)) return false;
     MEALKIT_INFO("Hosting on UDP port %u", udp->localPort());
+    if (m->encrypt) return hostWith(withEncryption(std::move(udp), m->roomSecret), maxPlayers, inputDelay);
     return hostWith(std::move(udp), maxPlayers, inputDelay);
 }
 
@@ -1926,6 +1934,7 @@ bool LockstepSession::join(const Address& hostAddress) {
     m->netStarted = true;
     auto udp = std::make_unique<UdpTransport>();
     if (!udp->open(0, hostAddress.ip == kLoopbackIp)) return false;
+    if (m->encrypt) return joinWith(withEncryption(std::move(udp), m->roomSecret), hostAddress);
     return joinWith(std::move(udp), hostAddress);
 }
 
@@ -2122,6 +2131,8 @@ void LockstepSession::reset() {
     fresh->contentHash = m->contentHash;
     fresh->acceptOtherBuilds = m->acceptOtherBuilds;
     fresh->conditions = m->conditions;
+    fresh->encrypt = m->encrypt;
+    fresh->roomSecret = m->roomSecret;
     std::copy(std::begin(m->contentParts), std::end(m->contentParts), std::begin(fresh->contentParts));
     fresh->simVersion = m->simVersion;
     fresh->gameVersion = m->gameVersion;

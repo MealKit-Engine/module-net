@@ -93,6 +93,12 @@ public:
     bool crossplay() const override;
     // Network condition simulation (delay/jitter/loss, mealkit/net/Conditions.h): before host/join. For tests
     void setConditions(const NetConditions& conditions);
+    // Direct UDP only (host/join; relays and other transports given to hostWith/joinWith are not wrapped), before host/join. On by default:
+    // X25519 handshake, then every packet is encrypted and authenticated (mealkit/net/Secure.h). A peer with it off can't talk to one with it on.
+    void setEncryption(bool enabled);
+    bool encryption() const;
+    // Invite code or password of the room, mixed into the encrypted handshake so only people who know it can join or pose as the host. Empty = open room
+    void setRoomSecret(const std::string& secret);
     // Host: automatic input delay adjustment (host's inputDelay is the initial value). The value changed mid-match is inputDelay()
     void setAutoDelay(const AutoDelay& autoDelay);
     // Host, mid-match: sends an engine command changing input delay to this value (from the same tick for everyone). For tests/game settings
