@@ -100,13 +100,16 @@ public:
     bool encryption() const;
     // Invite code or password of the room, mixed into the encrypted handshake so only people who know it can join or pose as the host. Empty = open room
     void setRoomSecret(const std::string& secret);
-    // Voice chat channel (the voice module; the session never looks inside a packet). sendVoice queues one packet [slot u8][...] (the slot byte
+    // Voice chat channel (the voice module; the session reads only two bytes of a packet: [slot u8][..][..][channel u8][...], at least 4 bytes). sendVoice queues one packet (the slot byte
     // is filled in by the host); queued packets go out after the match's own packets each update(), at most 64 wait. The handler gets every
     // packet that arrives, with packet[0] = the speaker's player index. Not sent offline, from a dedicated server, or outside lobby/match
     void setVoiceHandler(std::function<void(const u8* packet, u32 size)> handler);
     bool sendVoice(const u8* packet, u32 size);
     // Host only: stop forwarding (and hearing) one player's voice; the player is told and sendVoice refuses on their side. Not a sim command.
     // voiceMuted(): on the host, whether that player is muted; on a client, whether the host muted this client (the player argument is ignored)
+    // Host only: which group (team) each player is in. Channel byte 1 ("team chat") is forwarded only to players in the sender's group; channel 0 goes to
+    // everyone. The game decides the groups (from its own state) and calls this on the host; clients need not know them. All groups are 0 at the start
+    void setVoiceGroup(u32 player, u8 group);
     void setVoiceMuted(u32 player, bool muted);
     bool voiceMuted(u32 player) const;
     u64 voiceBytesSent() const;     // wire bytes of voice packets sent and received so far (the voice bandwidth row)

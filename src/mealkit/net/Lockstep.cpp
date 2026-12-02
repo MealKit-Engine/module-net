@@ -303,6 +303,8 @@ struct LockstepSession::Impl {
     std::deque<OutVoice> voiceOut;
     u64 voiceSent = 0, voiceRecv = 0;
     f64 voiceMuteSeen = -10.0; // client: when the host's mute notice last arrived
+    u8 voiceGroup[kMaxPlayers] = {}; // host: the group each player is in (setVoiceGroup); channel 1 goes only to the sender's group
+    static constexpr u32 kVoiceChannelIndex = 3; // packet[3]: 0 = everyone, 1 = the sender's group
     bool voiceMutedNow() const { return now - voiceMuteSeen < 3.5; }
     void queueVoice(const Address& to, const u8* packet, u32 size, u8 slot) {
         if (voiceOut.size() >= 64) voiceOut.pop_front(); // old voice is worth less than new voice
@@ -337,7 +339,7 @@ struct LockstepSession::Impl {
     }
     void voiceReceive(const Address& from, Reader& r, bool hostSide) {
         const u32 size = r.remaining();
-        if (size < 2 || size > kMaxVoicePacket) return;
+        if (size < 4 || size > kMaxVoicePacket) return;
         u8 packet[kMaxVoicePacket];
         r.bytes(packet, size);
         if (!r.ok) return;
@@ -346,8 +348,12 @@ struct LockstepSession::Impl {
             const Peer* sender = findPeer(from);
             if (!sender || sender->voiceMuted || (state != SessionState::Lobby && state != SessionState::Running)) return;
             packet[0] = sender->playerId; // the speaker's slot is decided here, never by the client
+            const bool group = packet[kVoiceChannelIndex] == 1;
+            const u8 senderGroup = sender->playerId < kMaxPlayers ? voiceGroup[sender->playerId] : 0;
             for (const Peer& p : peers)
-                if (p.playerId != sender->playerId) queueVoice(p.address, packet, size, packet[0]);
+                if (p.playerId != sender->playerId && (!group || (p.playerId < kMaxPlayers && voiceGroup[p.playerId] == senderGroup)))
+                    queueVoice(p.address, packet, size, packet[0]);
+            if (group && (localPlayer >= kMaxPlayers || voiceGroup[localPlayer] != senderGroup)) return; // the host is not on that team
         }
         if (voiceHandler) voiceHandler(packet, size);
     }
@@ -2221,11 +2227,14 @@ void LockstepSession::reset() {
 void LockstepSession::setVoiceHandler(std::function<void(const u8*, u32)> handler) { m->voiceHandler = std::move(handler); }
 
 bool LockstepSession::sendVoice(const u8* packet, u32 size) {
-    if (!packet || size < 2 || size > kMaxVoicePacket || m->offline || m->dedicated) return false;
+    if (!packet || size < 4 || size > kMaxVoicePacket || m->offline || m->dedicated) return false;
     if (!m->host && m->voiceMutedNow()) return false;
     if (m->state != SessionState::Lobby && m->state != SessionState::Running) return false;
     if (m->host) {
-        for (const Peer& p : m->peers) m->queueVoice(p.address, packet, size, m->localPlayer);
+        const bool group = packet[Impl::kVoiceChannelIndex] == 1;
+        const u8 mine = m->localPlayer < kMaxPlayers ? m->voiceGroup[m->localPlayer] : 0;
+        for (const Peer& p : m->peers)
+            if (!group || (p.playerId < kMaxPlayers && m->voiceGroup[p.playerId] == mine)) m->queueVoice(p.address, packet, size, m->localPlayer);
     } else {
         if (m->peers.empty()) return false;
         m->queueVoice(m->peers[0].address, packet, size, m->localPlayer);
@@ -2240,6 +2249,10 @@ void LockstepSession::setVoiceMuted(u32 player, bool muted) {
             p.voiceMuted = muted;
             p.voiceMuteSent = -10.0;
         }
+}
+
+void LockstepSession::setVoiceGroup(u32 player, u8 group) {
+    if (m->host && player < kMaxPlayers) m->voiceGroup[player] = group;
 }
 
 bool LockstepSession::voiceMuted(u32 player) const {
