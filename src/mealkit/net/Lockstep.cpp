@@ -84,6 +84,7 @@ enum class Packet : u8 {
     TickRequest, // new host → client: [match][from this tick] send me the confirmed ticks you have
     TickFill,    // client → new host: [match][first tick u32][count u8] per tick kMaxPlayers × input + commands
     Voice,       // voice chat packet, opaque to the session: [slot u8][...]. Client → host (slot ignored), host → client (slot = speaker). Never touches the match
+    VoiceMute,   // host → client: "you are muted in voice chat", repeated every second while it holds; no packet for 3.5 s means unmuted
 };
 using Reject = RejectReason;
 
@@ -205,6 +206,8 @@ struct Peer {
     bool ready = false;         // host: lobby ready
     InputKind input = InputKind::KeyboardMouse; // host: input device sent in the lobby signal
     u32 chatNext = 0;           // host: next number of chat received from this client
+    bool voiceMuted = false;    // host: this client's voice is not forwarded (setVoiceMuted)
+    f64 voiceMuteSent = -10.0;  // host: when the mute notice last went out
     u32 relayNext = 0;          // host: next number of relayed chat this client acknowledged
     bool chatAckDirty = false;  // host: needs to acknowledge received chat
     u64 token = 0;              // host: this client's session token (finds the same slot on reconnect)
@@ -299,6 +302,8 @@ struct LockstepSession::Impl {
     std::function<void(const u8*, u32)> voiceHandler;
     std::deque<OutVoice> voiceOut;
     u64 voiceSent = 0, voiceRecv = 0;
+    f64 voiceMuteSeen = -10.0; // client: when the host's mute notice last arrived
+    bool voiceMutedNow() const { return now - voiceMuteSeen < 3.5; }
     void queueVoice(const Address& to, const u8* packet, u32 size, u8 slot) {
         if (voiceOut.size() >= 64) voiceOut.pop_front(); // old voice is worth less than new voice
         OutVoice o;
@@ -309,6 +314,15 @@ struct LockstepSession::Impl {
         voiceOut.push_back(o);
     }
     void flushVoice() {
+        if (host) { // tell muted clients every second (they treat a silent host as "not muted", so nothing sticks if packets are lost)
+            for (Peer& p : peers) {
+                if (!p.voiceMuted || now - p.voiceMuteSent < 1.0) continue;
+                Writer w;
+                header(w, Packet::VoiceMute);
+                send(p.address, w);
+                p.voiceMuteSent = now;
+            }
+        }
         while (!voiceOut.empty()) {
             const OutVoice& o = voiceOut.front();
             Writer w;
@@ -330,7 +344,7 @@ struct LockstepSession::Impl {
         voiceRecv += size;
         if (hostSide) {
             const Peer* sender = findPeer(from);
-            if (!sender || (state != SessionState::Lobby && state != SessionState::Running)) return;
+            if (!sender || sender->voiceMuted || (state != SessionState::Lobby && state != SessionState::Running)) return;
             packet[0] = sender->playerId; // the speaker's slot is decided here, never by the client
             for (const Peer& p : peers)
                 if (p.playerId != sender->playerId) queueVoice(p.address, packet, size, packet[0]);
@@ -1538,6 +1552,9 @@ struct LockstepSession::Impl {
         case Packet::Voice:
             voiceReceive(from, r, false);
             break;
+        case Packet::VoiceMute:
+            voiceMuteSeen = now;
+            break;
         case Packet::ConnectAccept: {
             const u8 id = r.get<u8>();
             const u8 maxP = r.get<u8>();
@@ -2205,6 +2222,7 @@ void LockstepSession::setVoiceHandler(std::function<void(const u8*, u32)> handle
 
 bool LockstepSession::sendVoice(const u8* packet, u32 size) {
     if (!packet || size < 2 || size > kMaxVoicePacket || m->offline || m->dedicated) return false;
+    if (!m->host && m->voiceMutedNow()) return false;
     if (m->state != SessionState::Lobby && m->state != SessionState::Running) return false;
     if (m->host) {
         for (const Peer& p : m->peers) m->queueVoice(p.address, packet, size, m->localPlayer);
@@ -2213,6 +2231,22 @@ bool LockstepSession::sendVoice(const u8* packet, u32 size) {
         m->queueVoice(m->peers[0].address, packet, size, m->localPlayer);
     }
     return true;
+}
+
+void LockstepSession::setVoiceMuted(u32 player, bool muted) {
+    if (!m->host) return;
+    for (Peer& p : m->peers)
+        if (p.playerId == player) {
+            p.voiceMuted = muted;
+            p.voiceMuteSent = -10.0;
+        }
+}
+
+bool LockstepSession::voiceMuted(u32 player) const {
+    if (!m->host) return m->voiceMutedNow();
+    for (const Peer& p : m->peers)
+        if (p.playerId == player) return p.voiceMuted;
+    return false;
 }
 
 u64 LockstepSession::voiceBytesSent() const { return m->voiceSent; }

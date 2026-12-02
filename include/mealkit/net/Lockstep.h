@@ -105,6 +105,10 @@ public:
     // packet that arrives, with packet[0] = the speaker's player index. Not sent offline, from a dedicated server, or outside lobby/match
     void setVoiceHandler(std::function<void(const u8* packet, u32 size)> handler);
     bool sendVoice(const u8* packet, u32 size);
+    // Host only: stop forwarding (and hearing) one player's voice; the player is told and sendVoice refuses on their side. Not a sim command.
+    // voiceMuted(): on the host, whether that player is muted; on a client, whether the host muted this client (the player argument is ignored)
+    void setVoiceMuted(u32 player, bool muted);
+    bool voiceMuted(u32 player) const;
     u64 voiceBytesSent() const;     // wire bytes of voice packets sent and received so far (the voice bandwidth row)
     u64 voiceBytesReceived() const;
     // Host: automatic input delay adjustment (host's inputDelay is the initial value). The value changed mid-match is inputDelay()
