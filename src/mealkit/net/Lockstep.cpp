@@ -21,6 +21,7 @@ namespace mealkit::net {
 namespace {
 
 constexpr u32 kMagic = 0x52545341u; // "ASTR"
+constexpr u32 kMaxVoicePacket = 480; // one voice packet: slot, sequence and an Opus frame (voice::kMaxPacket is 403)
 constexpr u32 kMaxPacket = 1170;    // size that doesn't fragment on internet paths, and the EOS P2P limit (EOS_P2P_MAX_PACKET_SIZE)
 constexpr f64 kKeepAliveInterval = 1.0 / 30.0;
 constexpr f64 kLobbyInterval = 0.5;
@@ -82,6 +83,7 @@ enum class Packet : u8 {
     Handoff,     // host → client: the host is leaving, hand over per the succession list (instead of Disconnect)
     TickRequest, // new host → client: [match][from this tick] send me the confirmed ticks you have
     TickFill,    // client → new host: [match][first tick u32][count u8] per tick kMaxPlayers × input + commands
+    Voice,       // voice chat packet, opaque to the session: [slot u8][...]. Client → host (slot ignored), host → client (slot = speaker). Never touches the match
 };
 using Reject = RejectReason;
 
@@ -143,6 +145,7 @@ struct Reader {
     bool ok = true;
 
     Reader(const u8* d, u32 s) : data(d), size(s) {}
+    u32 remaining() const { return pos <= size ? size - pos : 0; }
     template <class T>
     T get() {
         T v{};
@@ -287,6 +290,53 @@ struct LockstepSession::Impl {
     bool acceptOtherBuilds = false;
     NetConditions conditions;
     bool encrypt = true;      // direct UDP only (host/join); Steam, EOS and other transports given to hostWith/joinWith are left as they are
+    // Voice channel (voice module): packets wait in their own queue and go out after everything the match needs this update
+    struct OutVoice {
+        Address to;
+        u32 size = 0;
+        u8 data[kMaxVoicePacket];
+    };
+    std::function<void(const u8*, u32)> voiceHandler;
+    std::deque<OutVoice> voiceOut;
+    u64 voiceSent = 0, voiceRecv = 0;
+    void queueVoice(const Address& to, const u8* packet, u32 size, u8 slot) {
+        if (voiceOut.size() >= 64) voiceOut.pop_front(); // old voice is worth less than new voice
+        OutVoice o;
+        o.to = to;
+        o.size = size;
+        std::memcpy(o.data, packet, size);
+        o.data[0] = slot;
+        voiceOut.push_back(o);
+    }
+    void flushVoice() {
+        while (!voiceOut.empty()) {
+            const OutVoice& o = voiceOut.front();
+            Writer w;
+            header(w, Packet::Voice);
+            w.bytes(o.data, o.size);
+            if (transport && w.ok) {
+                transport->send(o.to, w.data, w.size);
+                voiceSent += w.size;
+            }
+            voiceOut.pop_front();
+        }
+    }
+    void voiceReceive(const Address& from, Reader& r, bool hostSide) {
+        const u32 size = r.remaining();
+        if (size < 2 || size > kMaxVoicePacket) return;
+        u8 packet[kMaxVoicePacket];
+        r.bytes(packet, size);
+        if (!r.ok) return;
+        voiceRecv += size;
+        if (hostSide) {
+            const Peer* sender = findPeer(from);
+            if (!sender || (state != SessionState::Lobby && state != SessionState::Running)) return;
+            packet[0] = sender->playerId; // the speaker's slot is decided here, never by the client
+            for (const Peer& p : peers)
+                if (p.playerId != sender->playerId) queueVoice(p.address, packet, size, packet[0]);
+        }
+        if (voiceHandler) voiceHandler(packet, size);
+    }
     std::string roomSecret;   // mixed into the encrypted handshake; empty = open room
     AutoDelay autoDelay;
     f64 lastDelayCheck = 0.0, lastDelayChange = 0.0;
@@ -1061,6 +1111,9 @@ struct LockstepSession::Impl {
             if (finalize()) sendPending = true;
             break;
         }
+        case Packet::Voice:
+            voiceReceive(from, r, true);
+            break;
         case Packet::Chat: {
             if (!peer) return;
             const u32 relayAck = r.get<u32>();
@@ -1482,6 +1535,9 @@ struct LockstepSession::Impl {
         h.lastRecv = now;
 
         switch (type) {
+        case Packet::Voice:
+            voiceReceive(from, r, false);
+            break;
         case Packet::ConnectAccept: {
             const u8 id = r.get<u8>();
             const u8 maxP = r.get<u8>();
@@ -2094,6 +2150,7 @@ void LockstepSession::update(f64 now) {
 
     if (m->host) m->hostUpdate();
     else m->clientUpdate();
+    m->flushVoice(); // after the match's own packets
 
     const f64 window = now - m->statsWindowStart;
     if (window >= 1.0) {
@@ -2143,6 +2200,23 @@ void LockstepSession::reset() {
     delete m;
     m = fresh;
 }
+
+void LockstepSession::setVoiceHandler(std::function<void(const u8*, u32)> handler) { m->voiceHandler = std::move(handler); }
+
+bool LockstepSession::sendVoice(const u8* packet, u32 size) {
+    if (!packet || size < 2 || size > kMaxVoicePacket || m->offline || m->dedicated) return false;
+    if (m->state != SessionState::Lobby && m->state != SessionState::Running) return false;
+    if (m->host) {
+        for (const Peer& p : m->peers) m->queueVoice(p.address, packet, size, m->localPlayer);
+    } else {
+        if (m->peers.empty()) return false;
+        m->queueVoice(m->peers[0].address, packet, size, m->localPlayer);
+    }
+    return true;
+}
+
+u64 LockstepSession::voiceBytesSent() const { return m->voiceSent; }
+u64 LockstepSession::voiceBytesReceived() const { return m->voiceRecv; }
 
 SessionState LockstepSession::state() const { return m->state; }
 const char* LockstepSession::endReason() const { return m->endReason.c_str(); }

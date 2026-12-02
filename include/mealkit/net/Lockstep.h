@@ -5,6 +5,7 @@
 #include "mealkit/net/Transport.h"
 #include "mealkit/session/Session.h"
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -99,6 +100,13 @@ public:
     bool encryption() const;
     // Invite code or password of the room, mixed into the encrypted handshake so only people who know it can join or pose as the host. Empty = open room
     void setRoomSecret(const std::string& secret);
+    // Voice chat channel (the voice module; the session never looks inside a packet). sendVoice queues one packet [slot u8][...] (the slot byte
+    // is filled in by the host); queued packets go out after the match's own packets each update(), at most 64 wait. The handler gets every
+    // packet that arrives, with packet[0] = the speaker's player index. Not sent offline, from a dedicated server, or outside lobby/match
+    void setVoiceHandler(std::function<void(const u8* packet, u32 size)> handler);
+    bool sendVoice(const u8* packet, u32 size);
+    u64 voiceBytesSent() const;     // wire bytes of voice packets sent and received so far (the voice bandwidth row)
+    u64 voiceBytesReceived() const;
     // Host: automatic input delay adjustment (host's inputDelay is the initial value). The value changed mid-match is inputDelay()
     void setAutoDelay(const AutoDelay& autoDelay);
     // Host, mid-match: sends an engine command changing input delay to this value (from the same tick for everyone). For tests/game settings
