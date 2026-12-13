@@ -1,0 +1,792 @@
+// Unit tests of the net module, built into the engine's mealkit_tests (engine repo builds only; docs/ENGINE_MODULES.md "Tests").
+//   mealkit_tests --only net
+#include <limits>
+#include <atomic>
+
+#include "mealkit/core/SystemRegistry.h"
+#include "mealkit/core/Composition.h"
+#include "mealkit/core/DetMath.h"
+#include "mealkit/core/Hash.h"
+#include "mealkit/core/Log.h"
+#include "mealkit/core/Memory.h"
+#include "mealkit/core/Random.h"
+#include "mealkit/game/Gym.h"
+#include "mealkit/game/InputRecord.h"
+#include "mealkit/game/Scenario.h"
+#if MEALKIT_TEST_FRONT // front end (bug reports, audio): not in the Linux/macOS headless build
+#include "mealkit/game/BugReport.h"
+#include "mealkit/platform/ProcessPool.h"
+#include <chrono>
+#include <thread>
+#endif
+#include "mealkit/core/Zip.h"
+#include "mealkit/game/Loadout.h"
+#include "mealkit/game/ProjectSettings.h"
+#include "mealkit/game/Save.h"
+#include "mealkit/game/Simulation.h"
+#include "mealkit/jobs/Jobs.h"
+#include "mealkit/core/Clock.h"
+#include "mealkit/net/Lockstep.h"
+#include "mealkit/net/Secure.h"
+#include "mealkit/net/Rooms.h"
+#include "mealkit/platform/Socket.h"
+#include "mealkit/core/Reflect.h"
+#include "mealkit/core/TextFormat.h"
+#include "mealkit/platform/Input.h"
+#include "mealkit/platform/Pack.h"
+#include "mealkit/platform/Paths.h"
+#include "mealkit/sim/Commands.h"
+#include "mealkit/sim/Movement.h"
+#include "mealkit/sim/NavGrid.h"
+#include "mealkit/sim/Pool.h"
+#include "mealkit/sim/TickEvents.h"
+#include "mealkit/sim/TickTimer.h"
+#if MEALKIT_TEST_UI
+#include "mealkit/game/FrameStats.h"
+#endif
+
+#include "TestRegistry.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+
+using namespace mealkit;
+
+namespace {
+
+MEALKIT_STRUCT(TestCommand) {
+    MEALKIT_FIELD(u32, value, 0, "값");
+    MEALKIT_FIELD(Vec3, where, {}, "위치");
+};
+
+MEALKIT_STRUCT(OtherCommand) {
+    MEALKIT_FIELD(u8, flag, 0, "표시");
+};
+
+// Collects commands per confirmed tick of a session: "tick player value" lines
+struct CommandLog {
+    std::vector<std::string> lines;
+    void collect(u32 tick, const net::TickInputs& in) {
+        sim::forEachCommand(in, [&](const sim::Command& c) {
+            if (TestCommand t; c.read(t)) lines.push_back(std::to_string(tick) + " " + std::to_string(c.player) + " " + std::to_string(t.value));
+            else if (c.is<OtherCommand>()) lines.push_back(std::to_string(tick) + " " + std::to_string(c.player) + " other");
+        });
+    }
+};
+
+TEST_CASE(net, command_channel) {
+    { // solo: sent commands go into the next confirmed tick, in send order
+        net::LockstepSession s;
+        TEST_CHECK(s.startOffline(1, 0));
+        TestCommand a;
+        a.value = 7;
+        TEST_CHECK(sim::sendCommand(s, a) && sim::sendCommand(s, OtherCommand{}));
+        TEST_CHECK(!s.submitCommand("x", 0) && !s.submitCommand(std::string(net::kMaxCommandBytes + 1, 'x').data(), net::kMaxCommandBytes + 1));
+        s.submitLocalInput(1, {});
+        CommandLog log;
+        log.collect(0, s.inputs(0));
+        log.collect(1, s.inputs(1));
+        TEST_CHECK(log.lines.size() == 2 && log.lines[0] == "1 0 7" && log.lines[1] == "1 0 other");
+
+        // Beyond the per-tick size, the rest go to the next tick
+        for (u32 i = 0; i < 40; ++i) {
+            TestCommand c;
+            c.value = 100 + i;
+            sim::sendCommand(s, c);
+        }
+        CommandLog more; // one command is 22 bytes (header 2 + type 4 + 16) → 11 per tick
+        for (u32 t = 2; t < 6; ++t) {
+            s.submitLocalInput(t, {});
+            more.collect(t, s.inputs(t));
+            TEST_CHECK(s.inputs(t).commandBytes <= net::kCommandBytesPerTick);
+        }
+        TEST_CHECK(more.lines.size() == 40 && more.lines.front() == "2 0 100" && more.lines.back() == "5 0 139");
+        TEST_CHECK(more.lines[10] == "2 0 110" && more.lines[11] == "3 0 111");
+
+        // Goes into the input recording too
+        const std::string path = executableDirectory() + "/test_commands.rec";
+        {
+            game::InputRecordWriter w;
+            TEST_CHECK(w.open(path, {1, 1, 0}, 0));
+            for (u32 t = 0; t < 6; ++t) w.write(s.inputs(t), t);
+        }
+        game::InputRecording rec;
+        std::string error;
+        TEST_CHECK(game::loadInputRecording(path, rec, error) && rec.inputs.size() == 6);
+        CommandLog replayed;
+        for (u32 t = 0; t < 6; ++t) replayed.collect(t, rec.inputs[t]);
+        TEST_CHECK(replayed.lines.size() == 42 && replayed.lines[0] == log.lines[0] && replayed.lines.back() == more.lines.back());
+        removeFile(path);
+    }
+    { // host + client (UDP loopback): both see the same commands on the same tick
+        constexpr u16 kPort = 27931;
+        net::LockstepSession host, client;
+        TEST_CHECK(host.host(kPort, 2, 2, true));
+        TestCommand hostLoadout, clientLoadout; // match start data: sent in the lobby and confirmed by the start packet
+        hostLoadout.value = 11;
+        clientLoadout.value = 22;
+        TEST_CHECK(game::setLoadout(host, hostLoadout) && game::setLoadout(client, clientLoadout));
+        net::Address address;
+        net::startup();
+        TEST_CHECK(net::resolveAddress("127.0.0.1", kPort, address));
+        net::cleanup();
+        TEST_CHECK(client.join(address));
+        const f64 deadline = nowSeconds() + 5.0;
+        while (nowSeconds() < deadline && host.lobbyPlayerCount() < 2) {
+            host.update(nowSeconds());
+            client.update(nowSeconds());
+        }
+        host.startMatch(5, 0);
+        constexpr u32 kTicks = 60;
+        u32 next[2] = {0, 0};
+        CommandLog logs[2];
+        net::LockstepSession* sessions[2] = {&host, &client};
+        while (nowSeconds() < deadline && (next[0] < kTicks || next[1] < kTicks)) {
+            for (u32 i = 0; i < 2; ++i) {
+                net::LockstepSession& s = *sessions[i];
+                s.update(nowSeconds());
+                while (next[i] < kTicks && s.canExecute(next[i])) {
+                    const u32 t = next[i]++;
+                    logs[i].collect(t, s.inputs(t));
+                    s.tickExecuted(t, 0);
+                    if (t == 5 || t == 9) { // client twice, host once
+                        TestCommand c;
+                        c.value = t * 10 + i;
+                        if (i == 1 || t == 5) sim::sendCommand(s, c);
+                    }
+                    s.submitLocalInput(t + s.inputDelay(), {});
+                }
+            }
+        }
+        TEST_CHECK(next[0] == kTicks && next[1] == kTicks && !host.desynced());
+        for (net::LockstepSession* s : sessions) {
+            const game::MatchInfo match = game::matchInfo(*s);
+            TestCommand a, b;
+            TEST_CHECK(game::readLoadout(match, 0, a) && a.value == 11 && game::readLoadout(match, 1, b) && b.value == 22);
+            OtherCommand wrong;
+            TEST_CHECK(!game::readLoadout(match, 0, wrong)); // not read if the type differs
+        }
+        { // goes into the input recording header (version 3)
+            const std::string path = executableDirectory() + "/test_loadouts.rec";
+            {
+                game::InputRecordWriter w;
+                TEST_CHECK(w.open(path, game::matchInfo(host), 0));
+                w.write(host.inputs(0), 0);
+            }
+            game::InputRecording rec;
+            std::string error;
+            TestCommand b;
+            TEST_CHECK(game::loadInputRecording(path, rec, error) && rec.inputs.size() == 1 && game::readLoadout(rec.match, 1, b) &&
+                       b.value == 22);
+            removeFile(path);
+        }
+        TEST_CHECK(logs[0].lines.size() == 3 && logs[0].lines == logs[1].lines);
+        client.shutdown();
+        host.shutdown();
+    }
+}
+
+// Screen flow session: lobby names/ready/loadouts, chat relay, match → lobby → second match, LAN room announcements (UDP loopback)
+TEST_CASE(net, lobby_chat_rematch) {
+    TEST_CHECK(net::clampUtf8("abc", 2) == "ab");
+    TEST_CHECK(net::clampUtf8("\xEA\xB0\x80\xEA\xB0\x80", 4) == "\xEA\xB0\x80"); // doesn't cut in the middle of a Korean character (3 bytes)
+
+    constexpr u16 kPort = 27933;
+    net::LockstepSession host, client;
+    host.setLocalName("Host");
+    client.setLocalName("Guest");
+    TEST_CHECK(host.host(kPort, 4, 2, true));
+    TestCommand pick;
+    pick.value = 7;
+    TEST_CHECK(game::setLoadout(client, pick));
+    net::Address address;
+    net::startup();
+    TEST_CHECK(net::resolveAddress("127.0.0.1", kPort, address));
+    net::cleanup();
+    TEST_CHECK(client.join(address));
+    net::LockstepSession* sessions[2] = {&host, &client};
+    auto pump = [&](auto&& done, f64 seconds) {
+        const f64 until = nowSeconds() + seconds;
+        while (nowSeconds() < until && !done()) {
+            for (net::LockstepSession* s : sessions) s->update(nowSeconds());
+            sleepSeconds(0.001);
+        }
+        return done();
+    };
+    // Lobby: the client sees its own name/ready/loadout in the host's list
+    client.setLocalReady(true);
+    TEST_CHECK(pump([&] {
+        const auto& m = client.lobbyMembers();
+        return m.size() == 2 && m[0].host && m[0].name == "Host" && m[1].name == "Guest" && m[1].ready;
+    }, 5.0));
+    TestCommand seen;
+    TEST_CHECK(game::readLobbyLoadout(client.lobbyMembers()[1], seen) && seen.value == 7);
+    // Chat: both receive in the same order (the client's own comes back via the host)
+    TEST_CHECK(client.sendChat("hi") && host.sendChat("hello"));
+    TEST_CHECK(!host.sendChat("too fast")); // kChatInterval
+    TEST_CHECK(pump([&] { return host.chatLog().size() == 2 && client.chatLog().size() == 2; }, 5.0));
+    for (net::LockstepSession* s : sessions) {
+        TEST_CHECK(s->chatLog()[0].text == host.chatLog()[0].text && s->chatLog()[1].text == host.chatLog()[1].text);
+        TEST_CHECK(s->chatLog()[0].text == "hello" || s->chatLog()[1].text == "hello");
+    }
+    TEST_CHECK(host.chatLog()[0].name == (host.chatLog()[0].text == "hi" ? "Guest" : "Host"));
+    // Two matches: start → a few ticks → to the lobby (the client returns too and ready is cleared) → start again
+    for (u32 match = 1; match <= 2; ++match) {
+        host.startMatch(match, 0);
+        TEST_CHECK(pump([&] { return client.state() == net::SessionState::Running; }, 5.0));
+        TEST_CHECK(host.matchIndex() == match && client.matchIndex() == match);
+        u32 next[2] = {0, 0};
+        TEST_CHECK(pump([&] {
+            for (u32 i = 0; i < 2; ++i)
+                while (next[i] < 20 && sessions[i]->canExecute(next[i])) {
+                    const u32 t = next[i]++;
+                    sessions[i]->tickExecuted(t, t);
+                    sessions[i]->submitLocalInput(t + sessions[i]->inputDelay(), {});
+                }
+            return next[0] == 20 && next[1] == 20;
+        }, 5.0));
+        TEST_CHECK(!host.desynced());
+        host.returnToLobby();
+        TEST_CHECK(pump([&] { return client.state() == net::SessionState::Lobby; }, 5.0));
+        TEST_CHECK(!client.localReady());
+        client.setLocalReady(true);
+        TEST_CHECK(pump([&] { return host.lobbyMembers().size() == 2 && host.lobbyMembers()[1].ready; }, 5.0));
+    }
+    client.reset();
+    TEST_CHECK(client.state() == net::SessionState::Idle && client.localName() == "Guest");
+    TEST_CHECK(pump([&] { return host.lobbyPlayerCount() == 1; }, 5.0)); // people who left drop out of the lobby
+    host.shutdown();
+
+    // LAN room announcements: found even when sent only to 127.0.0.1, other game names are ignored
+    net::RoomFinder finder, other;
+    TEST_CHECK(finder.open("TestGame") && other.open("OtherGame"));
+    net::RoomAnnouncer announcer;
+    TEST_CHECK(announcer.open(false));
+    net::RoomAnnouncement room;
+    room.game = "TestGame";
+    room.hostName = "Host";
+    room.port = 12345;
+    room.players = 1;
+    room.maxPlayers = 4;
+    const f64 until = nowSeconds() + 3.0;
+    while (nowSeconds() < until && finder.rooms().empty()) {
+        announcer.update(nowSeconds(), room);
+        finder.update(nowSeconds());
+        other.update(nowSeconds());
+        sleepSeconds(0.01);
+    }
+    TEST_CHECK(finder.rooms().size() == 1 && finder.rooms()[0].hostName == "Host" &&
+               finder.rooms()[0].address.port == 12345 && other.rooms().empty());
+}
+
+// Packet encryption (net/Secure.h): the handshake and packets pass with the same room secret; another secret, a plain peer and a tampered or
+// forged packet get nothing through; a session with it on and a session with it off don't connect
+namespace {
+struct SecurePair {
+    std::unique_ptr<net::Transport> a, b;
+    net::Address toB, toA;
+    net::UdpTransport* rawA = nullptr; // not owned: plain access to the sockets under the wrappers
+    net::UdpTransport* rawB = nullptr;
+};
+
+// Sends from a to b and returns the number of packets b receives within the time (also lets the handshake finish)
+u32 pump(net::Transport& from, net::Transport& to, const net::Address& dest, const std::vector<std::vector<u8>>& packets, f64 seconds,
+         std::vector<std::vector<u8>>* out = nullptr) {
+    for (const std::vector<u8>& p : packets) from.send(dest, p.data(), static_cast<u32>(p.size()));
+    u32 got = 0;
+    const f64 until = nowSeconds() + seconds;
+    u8 buffer[1500];
+    net::Address source, back;
+    while (nowSeconds() < until) {
+        i32 n;
+        while ((n = to.receive(source, buffer, sizeof(buffer))) >= 0) {
+            ++got;
+            if (out) out->emplace_back(buffer, buffer + n);
+        }
+        from.receive(back, buffer, sizeof(buffer)); // the sender answers the handshake
+        sleepSeconds(0.002);
+    }
+    return got;
+}
+} // namespace
+
+TEST_CASE(net, net_encryption) {
+    net::startup();
+    net::Address addrA, addrB;
+    auto makePair = [&](const std::string& secretA, const std::string& secretB, bool encryptA, bool encryptB, u16 portA, u16 portB,
+                        net::UdpTransport** rawA, net::UdpTransport** rawB, std::unique_ptr<net::Transport>& a,
+                        std::unique_ptr<net::Transport>& b) {
+        auto ua = std::make_unique<net::UdpTransport>();
+        auto ub = std::make_unique<net::UdpTransport>();
+        TEST_CHECK(ua->open(portA, true) && ub->open(portB, true));
+        *rawA = ua.get();
+        *rawB = ub.get();
+        a = encryptA ? net::withEncryption(std::move(ua), secretA) : std::unique_ptr<net::Transport>(std::move(ua));
+        b = encryptB ? net::withEncryption(std::move(ub), secretB) : std::unique_ptr<net::Transport>(std::move(ub));
+    };
+    TEST_CHECK(net::resolveAddress("127.0.0.1", 27941, addrA) && net::resolveAddress("127.0.0.1", 27942, addrB));
+    std::vector<std::vector<u8>> msgs;
+    for (u32 i = 0; i < 20; ++i) msgs.push_back(std::vector<u8>(40 + i, static_cast<u8>(i + 1)));
+
+    { // same secret: everything arrives intact and in order, and only encrypted bytes cross the wire
+        net::UdpTransport *ra, *rb;
+        std::unique_ptr<net::Transport> a, b;
+        makePair("room-7", "room-7", true, true, 27941, 27942, &ra, &rb, a, b);
+        std::vector<std::vector<u8>> got;
+        TEST_CHECK(pump(*a, *b, addrB, msgs, 1.0, &got) == msgs.size());
+        TEST_CHECK(got == msgs);
+    }
+    { // another secret: nothing gets through, either way
+        net::UdpTransport *ra, *rb;
+        std::unique_ptr<net::Transport> a, b;
+        makePair("room-7", "room-8", true, true, 27941, 27942, &ra, &rb, a, b);
+        TEST_CHECK(pump(*a, *b, addrB, msgs, 0.8) == 0);
+        TEST_CHECK(pump(*b, *a, addrA, msgs, 0.8) == 0);
+    }
+    { // one side without encryption: its plain packets are dropped by the other, and the encrypted side's packets are noise to it
+        net::UdpTransport *ra, *rb;
+        std::unique_ptr<net::Transport> a, b;
+        makePair("", "", false, true, 27941, 27942, &ra, &rb, a, b);
+        TEST_CHECK(pump(*a, *b, addrB, msgs, 0.5) == 0);
+        std::vector<std::vector<u8>> seen;
+        pump(*b, *a, addrA, msgs, 0.5, &seen);
+        for (const std::vector<u8>& packet : seen) TEST_CHECK(std::find(msgs.begin(), msgs.end(), packet) == msgs.end()); // only handshake bytes, never our payload
+    }
+    { // a forged data packet (no valid MAC) is rejected, genuine ones keep arriving
+        net::UdpTransport *ra, *rb;
+        std::unique_ptr<net::Transport> a, b;
+        makePair("", "", true, true, 27941, 27942, &ra, &rb, a, b);
+        std::vector<std::vector<u8>> first(1, std::vector<u8>(64, 0x5A));
+        TEST_CHECK(pump(*a, *b, addrB, first, 0.6) == 1);
+        // The same plain bytes sent again are a new packet (new sequence number) and arrive
+        TEST_CHECK(pump(*a, *b, addrB, first, 0.3) == 1);
+        // Raw bytes written straight to b's socket that look like a data packet but carry no valid MAC are dropped
+        std::vector<u8> forged(1 + 4 + 16 + 8, 0x11);
+        forged[0] = 0xE3;
+        ra->send(addrB, forged.data(), static_cast<u32>(forged.size()));
+        u8 buffer[1500];
+        net::Address source;
+        const f64 until = nowSeconds() + 0.3;
+        u32 got = 0;
+        while (nowSeconds() < until) {
+            while (b->receive(source, buffer, sizeof(buffer)) >= 0) ++got;
+            sleepSeconds(0.002);
+        }
+        TEST_CHECK(got == 0);
+    }
+    { // lockstep sessions: both with encryption (same secret) connect and see each other; with different secrets they never do
+        net::LockstepSession host, client;
+        host.setRoomSecret("abc");
+        client.setRoomSecret("abc");
+        TEST_CHECK(host.encryption() && host.host(27944, 2, 3, true));
+        net::Address address;
+        TEST_CHECK(net::resolveAddress("127.0.0.1", 27944, address) && client.join(address));
+        const f64 deadline = nowSeconds() + 5.0;
+        while (nowSeconds() < deadline && host.lobbyPlayerCount() < 2) {
+            host.update(nowSeconds());
+            client.update(nowSeconds());
+            sleepSeconds(0.001);
+        }
+        TEST_CHECK(host.lobbyPlayerCount() == 2);
+    }
+    {
+        net::LockstepSession host, client;
+        host.setRoomSecret("abc");
+        client.setRoomSecret("xyz");
+        TEST_CHECK(host.host(27945, 2, 3, true));
+        net::Address address;
+        TEST_CHECK(net::resolveAddress("127.0.0.1", 27945, address) && client.join(address));
+        const f64 until = nowSeconds() + 1.5;
+        while (nowSeconds() < until) {
+            host.update(nowSeconds());
+            client.update(nowSeconds());
+            sleepSeconds(0.001);
+        }
+        TEST_CHECK(host.lobbyPlayerCount() == 1);
+    }
+    {
+        net::LockstepSession host, client;
+        client.setEncryption(false);
+        TEST_CHECK(host.host(27946, 2, 3, true));
+        net::Address address;
+        TEST_CHECK(net::resolveAddress("127.0.0.1", 27946, address) && client.join(address));
+        const f64 until = nowSeconds() + 1.5;
+        while (nowSeconds() < until) {
+            host.update(nowSeconds());
+            client.update(nowSeconds());
+            sleepSeconds(0.001);
+        }
+        TEST_CHECK(host.lobbyPlayerCount() == 1);
+    }
+    net::cleanup();
+}
+
+// Network condition simulation: even with delay/jitter/loss, lockstep reaches the end with the same inputs (retransmit/redundant send paths)
+TEST_CASE(net, net_conditions) {
+    constexpr u16 kPort = 27935;
+    net::LockstepSession host, client;
+    const net::NetConditions bad{60.0f, 30.0f, 15.0f};
+    host.setConditions(bad);
+    client.setConditions(bad);
+    TEST_CHECK(host.host(kPort, 2, 3, true));
+    net::Address address;
+    net::startup();
+    TEST_CHECK(net::resolveAddress("127.0.0.1", kPort, address));
+    net::cleanup();
+    TEST_CHECK(client.join(address));
+    net::LockstepSession* sessions[2] = {&host, &client};
+    const f64 deadline = nowSeconds() + 15.0;
+    while (nowSeconds() < deadline && host.lobbyPlayerCount() < 2) {
+        for (net::LockstepSession* s : sessions) s->update(nowSeconds());
+        sleepSeconds(0.001);
+    }
+    host.startMatch(9, 0);
+    constexpr u32 kTicks = 90;
+    u32 next[2] = {0, 0};
+    u64 sum[2] = {0, 0};
+    while (nowSeconds() < deadline && (next[0] < kTicks || next[1] < kTicks)) {
+        for (u32 i = 0; i < 2; ++i) {
+            net::LockstepSession& s = *sessions[i];
+            s.update(nowSeconds());
+            while (next[i] < kTicks && s.canExecute(next[i])) {
+                const u32 t = next[i]++;
+                for (u32 p = 0; p < s.playerCount(); ++p) sum[i] = sum[i] * 31 + s.inputs(t).players[p].bytes[0];
+                s.tickExecuted(t, sum[i]);
+                net::PlayerInput in;
+                in.bytes[0] = static_cast<u8>(t * 7 + i);
+                s.submitLocalInput(t + s.inputDelay(), in);
+            }
+        }
+        sleepSeconds(0.001);
+    }
+    TEST_CHECK(next[0] == kTicks && next[1] == kTicks && sum[0] == sum[1] && !host.desynced());
+    TEST_CHECK(host.stats().rttMs == 0.0f && client.stats().rttMs > 40.0f); // the delay shows in the round trip the client measures
+    TEST_CHECK(host.pingMs(1) > 40 && host.pingMs(0) == 0); // per-player round-trip time measured by the host
+    // When the client stops sending input the match stalls, and both sides report waiting for player 1
+    const f64 stallUntil = nowSeconds() + 3.0;
+    while (nowSeconds() < stallUntil && !((host.waitingFor() & 2u) && (client.waitingFor() & 2u))) {
+        for (net::LockstepSession* s : sessions) s->update(nowSeconds());
+        while (host.canExecute(next[0])) {
+            host.tickExecuted(next[0], 0);
+            host.submitLocalInput(next[0] + host.inputDelay(), {});
+            ++next[0];
+        }
+        sleepSeconds(0.001);
+    }
+    TEST_CHECK((host.waitingFor() & 2u) && !(host.waitingFor() & 1u) && (client.waitingFor() & 2u));
+    client.shutdown();
+    host.shutdown();
+}
+
+// Replay session: provides only recorded inputs and stops at the end of the recording. My inputs/commands are discarded, and hashes differing from the recording are reported as desyncs
+TEST_CASE(net, replay_session) {
+    std::vector<net::TickInputs> inputs(4);
+    for (u32 t = 0; t < inputs.size(); ++t) inputs[t].players[1].bytes[0] = static_cast<u8>(10 + t);
+    net::LockstepSession s;
+    TEST_CHECK(s.startReplay(42, 5, {{1, 2}, {3}}, inputs, {100, 101, 102, 103}));
+    TEST_CHECK(s.isReplay() && s.state() == net::SessionState::Running && s.replayTicks() == 4);
+    TEST_CHECK(s.seed() == 42 && s.matchData() == 5 && s.playerCount() == 2 && s.loadout(1).size() == 1);
+    TEST_CHECK(!s.submitCommand("x", 1));
+    u32 t = 0;
+    while (s.canExecute(t)) {
+        TEST_CHECK(s.inputs(t).players[1].bytes[0] == 10 + t);
+        s.submitLocalInput(t + s.inputDelay(), {});
+        s.tickExecuted(t, t == 2 ? 999 : 100 + t);
+        ++t;
+    }
+    TEST_CHECK(t == 4 && s.desynced() && s.desyncTick() == 2);
+    TEST_CHECK(!s.startReplay(1, 0, {{}}, {}, {})); // can't open while Running
+}
+
+// Changing input delay: even when increased and decreased mid-match, both peers change from the same tick and reach the end with the same inputs (filling empty ticks, skipping overlapping ticks)
+TEST_CASE(net, input_delay_change) {
+    net::AutoDelay a;
+    a.tickMs = 1000.0f / 30.0f;
+    a.minTicks = 2;
+    a.maxTicks = 8;
+    TEST_CHECK(net::delayForRtt(0.0f, a) == 2 && net::delayForRtt(100.0f, a) == 5 && net::delayForRtt(2000.0f, a) == 8);
+
+    constexpr u16 kPort = 27937;
+    net::LockstepSession host, client;
+    TEST_CHECK(host.host(kPort, 2, 3, true));
+    net::Address address;
+    net::startup();
+    TEST_CHECK(net::resolveAddress("127.0.0.1", kPort, address));
+    net::cleanup();
+    TEST_CHECK(client.join(address));
+    net::LockstepSession* sessions[2] = {&host, &client};
+    const f64 deadline = nowSeconds() + 15.0;
+    while (nowSeconds() < deadline && host.lobbyPlayerCount() < 2) {
+        for (net::LockstepSession* s : sessions) s->update(nowSeconds());
+        sleepSeconds(0.001);
+    }
+    host.startMatch(3, 0);
+    constexpr u32 kTicks = 150;
+    u32 next[2] = {0, 0};
+    u64 sum[2] = {0, 0};
+    u32 delayAt[2][kTicks] = {};
+    bool raised = false, lowered = false;
+    while (nowSeconds() < deadline && (next[0] < kTicks || next[1] < kTicks)) {
+        for (u32 i = 0; i < 2; ++i) {
+            net::LockstepSession& s = *sessions[i];
+            s.update(nowSeconds());
+            while (next[i] < kTicks && s.canExecute(next[i])) {
+                const u32 t = next[i]++;
+                for (u32 p = 0; p < s.playerCount(); ++p) sum[i] = sum[i] * 31 + s.inputs(t).players[p].bytes[0] + 1;
+                s.tickExecuted(t, sum[i]);
+                delayAt[i][t] = s.inputDelay();
+                net::PlayerInput in;
+                in.bytes[0] = static_cast<u8>(t * 3 + i * 101);
+                s.submitLocalInput(t + s.inputDelay(), in);
+            }
+        }
+        if (!raised && next[0] >= 30) raised = host.requestInputDelay(7);
+        if (!lowered && next[0] >= 80) lowered = host.requestInputDelay(2);
+        sleepSeconds(0.001);
+    }
+    TEST_CHECK(raised && lowered && next[0] == kTicks && next[1] == kTicks && sum[0] == sum[1] && !host.desynced());
+    TEST_CHECK(host.inputDelay() == 2 && client.inputDelay() == 2);
+    bool sameSwitch = true, sawSeven = false;
+    for (u32 t = 0; t < kTicks; ++t) {
+        sameSwitch = sameSwitch && delayAt[0][t] == delayAt[1][t];
+        sawSeven = sawSeven || delayAt[0][t] == 7;
+    }
+    TEST_CHECK(sameSwitch && sawSeven); // everyone changed on the same tick
+    client.shutdown();
+    host.shutdown();
+}
+
+// Host migration with peers that joined a running match: once caught up they take over as host; while still catching up they are
+// passed over for a peer that can (UDP loopback)
+TEST_CASE(net, late_joiner_host_migration) {
+    struct Node {
+        net::LockstepSession s;
+        u32 next = 0;
+        u64 sum = 0;          // the "world": what the join snapshot carries
+        bool simulate = true; // false: receives the snapshot but never catches up
+        void step() {
+            s.update(nowSeconds());
+            if (s.state() != net::SessionState::Running || !simulate) return;
+            std::vector<u8> bytes;
+            if (s.takeJoinSnapshot(bytes) && bytes.size() == sizeof(sum)) {
+                std::memcpy(&sum, bytes.data(), sizeof(sum));
+                next = s.joinTick();
+            }
+            for (u32 i = 0, n = s.catchingUp() ? 8 : 1; i < n; ++i) {
+                if (s.snapshotWanted()) {
+                    bytes.resize(sizeof(sum));
+                    std::memcpy(bytes.data(), &sum, sizeof(sum));
+                    s.provideSnapshot(next, bytes);
+                }
+                if (!s.canExecute(next)) return;
+                const u32 t = next++;
+                for (u32 p = 0; p < s.playerCount(); ++p) sum = sum * 31 + s.inputs(t).players[p].bytes[0] + 1;
+                s.tickExecuted(t, sum);
+                net::PlayerInput in;
+                in.bytes[0] = static_cast<u8>(t * 3 + s.localPlayer());
+                s.submitLocalInput(t + s.inputDelay(), in);
+            }
+        }
+    };
+    auto runUntil = [](std::initializer_list<Node*> nodes, auto done) {
+        const f64 deadline = nowSeconds() + 10.0;
+        while (nowSeconds() < deadline && !done()) {
+            for (Node* n : nodes) n->step();
+            sleepSeconds(0.001);
+        }
+        return done();
+    };
+    auto runFor = [&](std::initializer_list<Node*> nodes, f64 seconds) {
+        const f64 end = nowSeconds() + seconds;
+        runUntil(nodes, [&] { return nowSeconds() >= end; });
+    };
+    auto loopback = [](u16 port) {
+        net::Address address;
+        net::startup();
+        TEST_CHECK(net::resolveAddress("127.0.0.1", port, address));
+        net::cleanup();
+        return address;
+    };
+    { // the only other peer joined late: it takes over
+        constexpr u16 kPort = 27951;
+        Node host, late;
+        TEST_CHECK(host.s.host(kPort, 2, 3, true));
+        host.s.startMatch(1, 0);
+        TEST_CHECK(runUntil({&host}, [&] { return host.next >= 30; }));
+        TEST_CHECK(late.s.join(loopback(kPort)));
+        TEST_CHECK(runUntil({&host, &late}, [&] { return late.next > 0 && !late.s.catchingUp(); }));
+        runFor({&host, &late}, 1.5); // the host hears its inputs and sends the succession list
+        host.s.shutdown();
+        const u32 from = late.next;
+        TEST_CHECK(runUntil({&late}, [&] { return late.s.isHost() && late.next >= from + 30; }));
+        TEST_CHECK(late.s.state() == net::SessionState::Running && late.s.hostMigrations() == 1 && !late.s.desynced());
+        late.s.shutdown();
+    }
+    { // a peer still catching up sits before a caught-up one in slot order: the caught-up one takes over
+        constexpr u16 kPort = 27953;
+        Node host, first, second, joining;
+        first.s.setLocalName("first");
+        second.s.setLocalName("second");
+        joining.s.setLocalName("first"); // the first player coming back: takes slot 1 again
+        joining.simulate = false;
+        TEST_CHECK(host.s.host(kPort, 3, 3, true) && first.s.join(loopback(kPort)));
+        TEST_CHECK(runUntil({&host, &first}, [&] { return host.s.lobbyPlayerCount() == 2; }));
+        TEST_CHECK(second.s.join(loopback(kPort)));
+        TEST_CHECK(runUntil({&host, &first, &second}, [&] { return host.s.lobbyPlayerCount() == 3; }));
+        host.s.startMatch(2, 0);
+        TEST_CHECK(runUntil({&host, &first, &second}, [&] { return second.next >= 30 && second.s.localPlayer() == 2; }));
+        first.s.shutdown();
+        runFor({&host, &second}, 0.5);
+        TEST_CHECK(joining.s.join(loopback(kPort)));
+        TEST_CHECK(runUntil({&host, &second, &joining}, [&] { return joining.s.catchingUp(); }));
+        TEST_CHECK(joining.s.localPlayer() == 1);
+        runFor({&host, &second, &joining}, 1.5);
+        host.s.shutdown();
+        const u32 from = second.next;
+        TEST_CHECK(runUntil({&second, &joining}, [&] { return second.s.isHost() && second.next >= from + 30; }));
+        TEST_CHECK(second.s.state() == net::SessionState::Running && !second.s.desynced());
+        joining.s.shutdown();
+        second.s.shutdown();
+    }
+}
+
+// Connection rejection reasons: version if the simulation version differs (with the host's game version), differing components if game data differs
+TEST_CASE(net, join_reject_reasons) {
+    constexpr u16 kPort = 27939;
+    net::Address address;
+    net::startup();
+    TEST_CHECK(net::resolveAddress("127.0.0.1", kPort, address));
+    net::cleanup();
+    auto tryJoin = [&](u64 clientSim, const u64* clientParts, u64 clientContent) {
+        net::LockstepSession host, client;
+        const u64 hostParts[static_cast<u32>(net::ContentPart::Count)] = {1, 2, 3, 4, 5, 6};
+        host.setBuild(0xABCull, "1.3");
+        host.setContentParts(hostParts);
+        host.setContentHash(100);
+        client.setBuild(clientSim, "1.2");
+        client.setContentParts(clientParts);
+        client.setContentHash(clientContent);
+        TEST_CHECK(host.host(kPort, 2, 3, true) && client.join(address));
+        const f64 until = nowSeconds() + 5.0;
+        while (nowSeconds() < until && client.state() == net::SessionState::Connecting) {
+            host.update(nowSeconds());
+            client.update(nowSeconds());
+            sleepSeconds(0.001);
+        }
+        net::RejectInfo info = client.rejectInfo();
+        client.shutdown();
+        host.shutdown();
+        return info;
+    };
+    static_assert(static_cast<u32>(net::ContentPart::Count) == 6);
+    const u64 same[6] = {1, 2, 3, 4, 5, 6};
+    const u64 otherTuning[6] = {1, 2, 9, 4, 8, 6};
+    const u64 otherDialogue[6] = {1, 2, 3, 4, 5, 7};
+    net::RejectInfo r = tryJoin(0xDEFull, same, 100);
+    TEST_CHECK(r.reason == net::RejectReason::Version && r.hostVersion == "1.3");
+    r = tryJoin(0xABCull, otherTuning, 101);
+    TEST_CHECK(r.reason == net::RejectReason::Content &&
+               r.contentMask == ((1u << static_cast<u32>(net::ContentPart::Tuning)) | (1u << static_cast<u32>(net::ContentPart::Tables))));
+    r = tryJoin(0xABCull, otherDialogue, 102);
+    TEST_CHECK(r.reason == net::RejectReason::Content && r.contentMask == (1u << static_cast<u32>(net::ContentPart::Dialogue)));
+    r = tryJoin(0xABCull, same, 100);
+    TEST_CHECK(r.reason == net::RejectReason::None); // joins if identical
+}
+
+// Crossplay: input kinds travel in lobby signals, a same-input-only host rejects other kinds, and crossplay off still meets the same OS
+TEST_CASE(net, join_input_kind_crossplay) {
+    constexpr u16 kPort = 27941;
+    net::Address address;
+    net::startup();
+    TEST_CHECK(net::resolveAddress("127.0.0.1", kPort, address));
+    net::cleanup();
+    auto run = [&](bool sameInputOnly, net::InputKind clientInput, bool clientCrossplay, net::InputKind& seenByClient,
+                   net::InputKind& seenByHost) {
+        net::LockstepSession host, client;
+        host.setSameInputOnly(sameInputOnly);
+        host.setLocalInputKind(net::InputKind::Gamepad);
+        client.setLocalInputKind(clientInput);
+        client.setCrossplay(clientCrossplay);
+        TEST_CHECK(host.host(kPort, 2, 3, true) && client.join(address));
+        const f64 until = nowSeconds() + 5.0;
+        while (nowSeconds() < until && client.state() != net::SessionState::Ended &&
+               !(client.lobbyMembers().size() == 2 && host.lobbyMembers().size() == 2)) {
+            host.update(nowSeconds());
+            client.update(nowSeconds());
+            sleepSeconds(0.001);
+        }
+        if (client.lobbyMembers().size() == 2) seenByClient = client.lobbyMembers()[0].input;
+        if (host.lobbyMembers().size() == 2) seenByHost = host.lobbyMembers()[1].input;
+        net::RejectInfo info = client.rejectInfo();
+        client.shutdown();
+        host.shutdown();
+        return info;
+    };
+    net::InputKind byClient = net::InputKind::KeyboardMouse, byHost = net::InputKind::KeyboardMouse;
+    net::RejectInfo r = run(false, net::InputKind::Touch, false, byClient, byHost);
+    TEST_CHECK(r.reason == net::RejectReason::None); // crossplay off, same OS: joins
+    TEST_CHECK(byClient == net::InputKind::Gamepad && byHost == net::InputKind::Touch);
+    r = run(true, net::InputKind::KeyboardMouse, true, byClient, byHost);
+    TEST_CHECK(r.reason == net::RejectReason::Input && r.hostInput == net::InputKind::Gamepad);
+    r = run(true, net::InputKind::Gamepad, true, byClient, byHost);
+    TEST_CHECK(r.reason == net::RejectReason::None);
+}
+
+// Dedicated server: the host keeps slot 0 without playing, clients get 1 and 2, nobody takes over when it dies
+TEST_CASE(net, dedicated_server) {
+    constexpr u16 kPort = 27942;
+    net::Address address;
+    net::startup();
+    TEST_CHECK(net::resolveAddress("127.0.0.1", kPort, address));
+    net::cleanup();
+    net::LockstepSession server, a, b;
+    TEST_CHECK(server.hostDedicated(kPort, 8, 2, true) && server.dedicated());
+    TEST_CHECK(server.maxPlayers() == 7); // slot 0 is the server's
+    TEST_CHECK(a.join(address) && b.join(address));
+    auto pump = [&] {
+        server.update(nowSeconds());
+        a.update(nowSeconds());
+        b.update(nowSeconds());
+        sleepSeconds(0.001);
+    };
+    f64 until = nowSeconds() + 5.0;
+    while (nowSeconds() < until && !(a.lobbyPlayerCount() == 2 && b.lobbyPlayerCount() == 2 && server.lobbyPlayerCount() == 2)) pump();
+    TEST_CHECK(server.lobbyPlayerCount() == 2 && server.lobbyMembers().size() == 2);
+    for (const net::LobbyMember& member : server.lobbyMembers()) TEST_CHECK(!member.host && member.player >= 1);
+    server.startMatch(5, 0);
+    until = nowSeconds() + 5.0;
+    while (nowSeconds() < until && !(a.state() == net::SessionState::Running && b.state() == net::SessionState::Running)) pump();
+    TEST_CHECK(a.state() == net::SessionState::Running && b.state() == net::SessionState::Running);
+    TEST_CHECK(server.playerCount() == 3 && a.playerCount() == 3);
+    TEST_CHECK(a.localPlayer() + b.localPlayer() == 3 && a.localPlayer() >= 1 && b.localPlayer() >= 1);
+    // 60 ticks with only the clients (and the server's empty input) playing: the slot-0 disconnect arrives for everyone
+    u32 tickA = 0, tickB = 0, tickS = 0;
+    until = nowSeconds() + 5.0;
+    while (nowSeconds() < until && (tickA < 60 || tickB < 60 || tickS < 60)) {
+        pump();
+        auto step = [&](net::LockstepSession& s, u32& tick, bool plays) {
+            while (s.canExecute(tick) && tick < 60) {
+                s.tickExecuted(tick, 1);
+                ++tick;
+                s.submitLocalInput(tick + s.inputDelay() - 1, net::PlayerInput{});
+                (void)plays;
+            }
+        };
+        step(server, tickS, false);
+        step(a, tickA, true);
+        step(b, tickB, true);
+    }
+    TEST_CHECK(tickA >= 60 && tickB >= 60 && tickS >= 60);
+    TEST_CHECK((a.connectedMask() & 1u) == 0 && (b.connectedMask() & 1u) == 0 && (a.connectedMask() & 6u) == 6u);
+    // The server closes: it never sent a succession list, so the clients end instead of migrating
+    server.shutdown();
+    until = nowSeconds() + 5.0;
+    while (nowSeconds() < until && a.state() != net::SessionState::Ended) pump();
+    TEST_CHECK(a.state() == net::SessionState::Ended && a.hostMigrations() == 0);
+    a.shutdown();
+    b.shutdown();
+}
+
+} // namespace
