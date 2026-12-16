@@ -286,6 +286,9 @@ void LockstepSession::setContentHash(u64 hash) { m->contentHash = hash; }
 void LockstepSession::setContentParts(const u64* parts) {
     for (u32 i = 0; i < static_cast<u32>(ContentPart::Count); ++i) m->contentParts[i] = parts[i];
 }
+void LockstepSession::setPacks(const std::vector<PackInfo>& packs) {
+    m->packs.assign(packs.begin(), packs.begin() + std::min<size_t>(packs.size(), session::kMaxPacks));
+}
 void LockstepSession::setBuild(u64 simVersion, const std::string& gameVersion) {
     m->simVersion = simVersion;
     m->gameVersion = gameVersion;
@@ -577,6 +580,7 @@ void LockstepSession::reset() {
     fresh->encrypt = m->encrypt;
     fresh->roomSecret = m->roomSecret;
     std::copy(std::begin(m->contentParts), std::end(m->contentParts), std::begin(fresh->contentParts));
+    fresh->packs = m->packs;
     fresh->simVersion = m->simVersion;
     fresh->gameVersion = m->gameVersion;
     fresh->autoDelay = m->autoDelay;

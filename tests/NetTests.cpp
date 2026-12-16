@@ -695,6 +695,52 @@ TEST_CASE(net, join_reject_reasons) {
     TEST_CHECK(r.reason == net::RejectReason::None); // joins if identical
 }
 
+// A Content rejection carries the host's packs (id, version): the client lists the ones it lacks or has in another version, and its own the host lacks
+TEST_CASE(net, join_reject_packs) {
+    constexpr u16 kPort = 27961;
+    net::Address address;
+    net::startup();
+    TEST_CHECK(net::resolveAddress("127.0.0.1", kPort, address));
+    net::cleanup();
+    const u64 parts[static_cast<u32>(net::ContentPart::Count)] = {1, 2, 3, 4, 5, 6};
+    const auto tryJoin = [&](const std::vector<net::PackInfo>& hostPacks, const std::vector<net::PackInfo>& clientPacks, u64 clientContent,
+                             std::string& text) {
+        net::LockstepSession host, client;
+        host.setBuild(0xABCull, "1.3");
+        host.setContentParts(parts);
+        host.setContentHash(100);
+        host.setPacks(hostPacks);
+        client.setBuild(0xABCull, "1.3");
+        client.setContentParts(parts);
+        client.setContentHash(clientContent);
+        client.setPacks(clientPacks);
+        TEST_CHECK(host.host(kPort, 2, 3, true) && client.join(address));
+        const f64 until = nowSeconds() + 5.0;
+        while (nowSeconds() < until && client.state() == net::SessionState::Connecting) {
+            host.update(nowSeconds());
+            client.update(nowSeconds());
+            sleepSeconds(0.001);
+        }
+        net::RejectInfo info = client.rejectInfo();
+        text = client.endReason() ? client.endReason() : "";
+        client.shutdown();
+        host.shutdown();
+        return info;
+    };
+    const std::vector<net::PackInfo> base = {{"game", ""}};
+    const std::vector<net::PackInfo> withDlc = {{"game", ""}, {"dlc", "1.2"}};
+    std::string text;
+    net::RejectInfo r = tryJoin(withDlc, base, 101, text); // the client lacks the DLC
+    TEST_CHECK(r.reason == net::RejectReason::Content && r.hostPacks.size() == 2 && r.hostPacks[1].id == "dlc" && r.hostPacks[1].version == "1.2");
+    TEST_CHECK(text.find("needs pack dlc 1.2") != std::string::npos && text.find("lacks your") == std::string::npos);
+    r = tryJoin(base, withDlc, 101, text); // the host lacks the client's pack
+    TEST_CHECK(r.reason == net::RejectReason::Content && text.find("host lacks your pack dlc 1.2") != std::string::npos && text.find("needs pack") == std::string::npos);
+    r = tryJoin({{"game", ""}, {"dlc", "1.3"}}, withDlc, 101, text); // another version counts as missing, on both sides
+    TEST_CHECK(text.find("needs pack dlc 1.3") != std::string::npos && text.find("lacks your pack dlc 1.2") != std::string::npos);
+    r = tryJoin(withDlc, withDlc, 100, text);
+    TEST_CHECK(r.reason == net::RejectReason::None); // the same packs and data join
+}
+
 // Crossplay: input kinds travel in lobby signals, a same-input-only host rejects other kinds, and crossplay off still meets the same OS
 TEST_CASE(net, join_input_kind_crossplay) {
     constexpr u16 kPort = 27941;

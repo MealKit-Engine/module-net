@@ -56,6 +56,11 @@ void LockstepSession::Impl::sendReject(const Address& to, Reject reason, u32 con
     w.text(determinismGroup());
     w.text(platformName());
     w.put(static_cast<u8>(localInput));
+    w.put(static_cast<u8>(packs.size()));
+    for (const PackInfo& p : packs) {
+        w.text(p.id);
+        w.text(p.version);
+    }
     send(to, w);
 }
 

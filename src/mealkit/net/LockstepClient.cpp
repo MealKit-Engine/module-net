@@ -1,6 +1,8 @@
 // LockstepSession::Impl, part of module-net Lockstep (LockstepImpl.h). Client side: connecting, sending inputs and chat, receiving bundles, late start.
 #include "LockstepImpl.h"
 
+#include <algorithm>
+
 namespace mealkit::net {
 
 void LockstepSession::Impl::requestTicks() {
@@ -139,7 +141,27 @@ void LockstepSession::Impl::clientReceive(const Address& from, Reader& r, Packet
         rejectInfo.hostGroup = r.text(32);
         rejectInfo.hostPlatform = r.text(16);
         rejectInfo.hostInput = static_cast<InputKind>(std::min<u8>(r.get<u8>(), static_cast<u8>(InputKind::Touch)));
+        rejectInfo.hostPacks.clear();
+        const u8 packCount = r.ok ? r.get<u8>() : 0; // a host from before the pack list ends the packet here
+        for (u8 i = 0; i < packCount && i < session::kMaxPacks && r.ok; ++i) {
+            PackInfo p;
+            p.id = r.text(48);
+            p.version = r.text(24);
+            if (r.ok) rejectInfo.hostPacks.push_back(std::move(p));
+        }
         std::string reason = rejectText(rejectInfo.reason);
+        if (rejectInfo.reason == Reject::Content) { // which packs differ: the host's that we lack (or have in another version), ours it lacks
+            const auto has = [](const std::vector<PackInfo>& list, const PackInfo& p) {
+                return std::any_of(list.begin(), list.end(), [&](const PackInfo& q) { return q.id == p.id && q.version == p.version; });
+            };
+            std::string needs, extra;
+            for (const PackInfo& p : rejectInfo.hostPacks)
+                if (!has(packs, p)) needs += (needs.empty() ? "" : ", ") + p.id + (p.version.empty() ? "" : " " + p.version);
+            for (const PackInfo& p : packs)
+                if (!has(rejectInfo.hostPacks, p)) extra += (extra.empty() ? "" : ", ") + p.id + (p.version.empty() ? "" : " " + p.version);
+            if (!needs.empty()) reason += " (needs pack " + needs + ")";
+            if (!extra.empty()) reason += " (host lacks your pack " + extra + ")";
+        }
         if (rejectInfo.reason == Reject::Version) reason += " (yours " + gameVersion + ", host " + rejectInfo.hostVersion + ")";
         if (rejectInfo.reason == Reject::Platform) reason += " (yours " + std::string(determinismGroup()) + ", host " + rejectInfo.hostGroup + ")";
         end(reason.c_str());
