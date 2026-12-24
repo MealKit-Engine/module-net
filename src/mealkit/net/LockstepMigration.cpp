@@ -19,6 +19,7 @@ void LockstepSession::Impl::migrate(const char* why) {
         end("Connection to the host was lost");
         return;
     }
+    if (state == SessionState::Lobby) takeSeat();
     for (Successor& e : successors)
         if (e.player == hostPlayer) e.connected = false; // old host: a disconnected player (gets that slot if rejoining with the same token)
     const Successor next = *nextHost();
@@ -45,8 +46,92 @@ void LockstepSession::Impl::migrate(const char* why) {
     }
 }
 
+void LockstepSession::Impl::takeSeat() {
+    if (state != SessionState::Lobby) return;
+    for (const Successor& e : successors)
+        if (e.token == localToken) localPlayer = e.player;
+}
+
+void LockstepSession::Impl::followPass() {
+    takeSeat();
+    const Successor next = successors[0];
+    const u8 oldHost = successors[1].player;
+    ++migrations;
+    MEALKIT_INFO("Host player %u passed the room to player %u", oldHost, next.player);
+    hostPlayer = next.player;
+    relayStarted = false;
+    seated = true;
+    if (next.token == localToken) {
+        becomeHost(oldHost);
+        return;
+    }
+    peers[0] = Peer{};
+    peers[0].address = next.address;
+    peers[0].lastRecv = lastBundle = now;
+    sendConnect();
+}
+
+void LockstepSession::Impl::passTo(size_t index) {
+    Writer w;
+    header(w, Packet::HostPass);
+    const u32 countAt = w.size;
+    w.put(static_cast<u8>(0));
+    u8 count = 0;
+    successors.clear();
+    auto entry = [&](u8 player, u64 token, const std::string& name, const Address& a) {
+        w.put(player);
+        w.put(static_cast<u8>(1));
+        w.put(token);
+        w.text(name);
+        w.put(a.ip);
+        w.put(a.port);
+        w.put(a.userId);
+        ++count;
+        successors.push_back({player, true, token, name, a});
+    };
+    entry(peers[index].playerId, peers[index].token, peers[index].name, peers[index].address);
+    entry(localPlayer, localToken, localName, Address{}); // they know my address
+    for (size_t i = 0; i < peers.size(); ++i)
+        if (i != index) entry(peers[i].playerId, peers[i].token, peers[i].name, peers[i].address);
+    w.data[countAt] = count;
+    passPacket.assign(w.data, w.data + w.size);
+    passTargets.clear();
+    for (const Peer& p : peers) {
+        send(p.address, w);
+        passTargets.push_back(p.address);
+    }
+    passStart = passSent = now;
+    host = false;
+    localReady = false;
+    hostPlayer = successors[0].player;
+    ++migrations;
+    seated = true;
+    relayStarted = false;
+    relayLog.clear();
+    departed.clear();
+    kicked.clear();
+    memberSeen.assign(members.size(), now);
+    for (LobbyMember& member : members) member.host = member.player == hostPlayer;
+    lobbyCount = static_cast<u32>(members.size());
+    peers.assign(1, Peer{});
+    peers[0].address = successors[0].address;
+    peers[0].lastRecv = lastBundle = lastUpdate = now;
+    MEALKIT_INFO("Passed the room to player %u", hostPlayer);
+}
+
+void LockstepSession::Impl::repeatPass() {
+    if (passPacket.empty() || now - passStart > kPassRepeat || now - passSent < kPassInterval) return;
+    Writer w;
+    w.bytes(passPacket.data(), static_cast<u32>(passPacket.size()));
+    for (const Address& to : passTargets) send(to, w);
+    passSent = now;
+}
+
 void LockstepSession::Impl::becomeHost(u8 oldHost) {
     host = true;
+    passPacket.clear();
+    kicked.clear();
+    if (state == SessionState::Lobby) seated = true; // the room keeps its order: a host who came in second stays second
     std::vector<Peer> next;
     departed.clear();
     for (const Successor& e : successors) {
@@ -73,6 +158,7 @@ void LockstepSession::Impl::becomeHost(u8 oldHost) {
         next.push_back(std::move(p));
     }
     peers = std::move(next);
+    sortPeers(); // a passed list has the former host before the others
     relayLog.clear();
     relayEnd = 0;
     pendingCommands.clear();

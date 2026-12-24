@@ -359,6 +359,7 @@ bool LockstepSession::host(u16 port, u32 maxPlayers, u32 inputDelay, bool loopba
     auto udp = std::make_unique<UdpTransport>();
     if (!udp->open(port, loopbackOnly)) return false;
     MEALKIT_INFO("Hosting on UDP port %u", udp->localPort());
+    m->port = udp->localPort();
     if (m->encrypt) return hostWith(withEncryption(std::move(udp), m->roomSecret), maxPlayers, inputDelay);
     return hostWith(std::move(udp), maxPlayers, inputDelay);
 }
@@ -379,6 +380,7 @@ bool LockstepSession::join(const Address& hostAddress) {
     m->netStarted = true;
     auto udp = std::make_unique<UdpTransport>();
     if (!udp->open(0, hostAddress.ip == kLoopbackIp)) return false;
+    m->port = udp->localPort();
     if (m->encrypt) return joinWith(withEncryption(std::move(udp), m->roomSecret), hostAddress);
     return joinWith(std::move(udp), hostAddress);
 }
@@ -457,16 +459,85 @@ bool LockstepSession::crossplay() const { return m->crossplay; }
 
 const std::vector<LobbyMember>& LockstepSession::lobbyMembers() const { return m->members; }
 
+bool LockstepSession::kickPlayer(u32 player) {
+    if (!m->host || m->offline || (m->state != SessionState::Lobby && m->state != SessionState::Running)) return false;
+    const auto at = std::find_if(m->peers.begin(), m->peers.end(), [&](const Peer& p) { return p.playerId == player; });
+    if (at == m->peers.end()) return false;
+    m->kicked.push_back({at->token, at->address});
+    m->sendReject(at->address, Reject::Kicked); // if it's lost, whatever they send next gets it again
+    MEALKIT_INFO("Player %u was removed from the room", player);
+    if (m->state == SessionState::Running) {
+        const u64 token = at->token;
+        m->dropPeer(static_cast<size_t>(at - m->peers.begin()), "was removed");
+        // Their place is free for someone else
+        m->departed.erase(std::remove_if(m->departed.begin(), m->departed.end(), [&](const Departed& d) { return d.playerId == player && d.token == token; }),
+                          m->departed.end());
+    } else {
+        m->peers.erase(at);
+        for (Peer& p : m->peers) p.lastControlSend = -1.0; // everyone sees it right away
+        m->sendSuccession();
+    }
+    m->rebuildMembers();
+    return true;
+}
+
+bool LockstepSession::passHost(u32 player) {
+    if (!m->host || m->offline || m->dedicated || m->state != SessionState::Lobby) return false;
+    for (size_t i = 0; i < m->peers.size(); ++i) {
+        if (m->peers[i].playerId != player) continue;
+        m->passTo(i);
+        return true;
+    }
+    return false;
+}
+
+bool LockstepSession::movePlayer(u32 player, u32 to) {
+    if (!m->host || m->offline || m->dedicated || m->state != SessionState::Lobby || player >= kMaxPlayers || to >= m->maxPlayers) return false;
+    auto placeOf = [&](u32 id) -> u8* {
+        if (m->localPlayer == id) return &m->localPlayer;
+        for (Peer& p : m->peers)
+            if (p.playerId == id) return &p.playerId;
+        return nullptr;
+    };
+    u8* moved = placeOf(player);
+    if (!moved) return false;
+    if (player == to) return true;
+    u8* other = placeOf(to);
+    *moved = static_cast<u8>(to);
+    if (other) *other = static_cast<u8>(player);
+    for (Departed& d : m->departed) // a place kept for someone who left goes the other way
+        if (d.playerId == to) d.playerId = static_cast<u8>(player);
+    std::swap(m->voiceGroup[player], m->voiceGroup[to]);
+    m->hostPlayer = m->localPlayer;
+    m->seated = true;
+    m->sortPeers();
+    m->rebuildMembers();
+    for (Peer& p : m->peers) {
+        m->sendAccept(p);
+        p.lastControlSend = -1.0;
+    }
+    m->sendSuccession();
+    return true;
+}
+
+u16 LockstepSession::localPort() const { return m->port; }
+
 void LockstepSession::startMatch(u64 seed, u32 matchData) {
     if (!m->host || m->state != SessionState::Lobby) return;
-    m->localPlayer = m->hostPlayer = 0; // a successor host is also index 0 in a new match
-    m->rebuildMembers(); // list at start (shown during the match)
-    m->playerCount = 1 + static_cast<u32>(m->peers.size());
+    // Indices without gaps (someone may have left the lobby): the host first, or the room's own order once the host arranged it
+    std::vector<Peer*> order; // nullptr: the host
+    for (Peer& p : m->peers) order.push_back(&p);
+    const bool keep = m->seated && !m->dedicated;
+    const size_t mine = keep ? static_cast<size_t>(std::count_if(m->peers.begin(), m->peers.end(), [&](const Peer& p) { return p.playerId < m->localPlayer; })) : 0u;
+    order.insert(order.begin() + static_cast<std::ptrdiff_t>(mine), nullptr);
     for (std::vector<u8>& l : m->loadouts) l.clear();
-    m->loadouts[0] = m->localLoadout;
-    // Renumber without gaps (indices are empty if someone left the lobby)
-    for (size_t i = 0; i < m->peers.size(); ++i) m->loadouts[i + 1] = m->peers[i].loadout;
-    for (size_t i = 0; i < m->members.size(); ++i) m->members[i].player = static_cast<u8>(i + (m->dedicated ? 1u : 0u));
+    for (size_t i = 0; i < order.size(); ++i) {
+        if (order[i]) order[i]->playerId = static_cast<u8>(i);
+        else m->localPlayer = m->hostPlayer = static_cast<u8>(i);
+        m->loadouts[i] = order[i] ? order[i]->loadout : m->localLoadout;
+    }
+    m->rebuildMembers(); // list at start (shown during the match)
+    m->playerCount = static_cast<u32>(order.size());
     m->seed = seed;
     m->matchData = matchData;
     if (m->autoDelay.enabled && !m->offline) { // from round-trip times measured in the lobby
@@ -479,7 +550,6 @@ void LockstepSession::startMatch(u64 seed, u32 matchData) {
     ++m->matchIndex;
     for (size_t i = 0; i < m->peers.size(); ++i) {
         Peer& p = m->peers[i];
-        p.playerId = static_cast<u8>(i + 1);
         p.started = false;
         p.lastControlSend = -1.0;
         p.inputNext = m->inputDelay;

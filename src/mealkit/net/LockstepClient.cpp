@@ -96,6 +96,12 @@ void LockstepSession::Impl::enterLobbyFromMatch() {
 
 void LockstepSession::Impl::clientReceive(const Address& from, Reader& r, Packet type) {
     if (!(from == peers[0].address)) {
+        if (type == Packet::ConnectRequest && !passPacket.empty()) { // I passed the host on and they missed it
+            Writer w;
+            w.bytes(passPacket.data(), static_cast<u32>(passPacket.size()));
+            send(from, w);
+            return;
+        }
         // The successor became host first and is sending (I missed the Handoff): switch over immediately
         const Successor* next = nextHost();
         const bool fromHost = type == Packet::Bundle || type == Packet::Succession || type == Packet::TickRequest ||
@@ -202,6 +208,7 @@ void LockstepSession::Impl::clientReceive(const Address& from, Reader& r, Packet
             entry.ready = (flags & kMemberReady) != 0;
             entry.host = (flags & kMemberHost) != 0;
             entry.input = inputOf(flags);
+            seated = (flags & kMemberSeated) != 0;
             size_t at = 0;
             while (at < members.size() && members[at].player != entry.player) ++at;
             if (at == members.size()) {
@@ -211,9 +218,10 @@ void LockstepSession::Impl::clientReceive(const Address& from, Reader& r, Packet
             members[at] = std::move(entry);
             memberSeen[at] = now;
         }
-        // People who left: remove those who haven't come back for a few lobby signals (each signal may carry only some)
+        // People who left or moved: gone at once when the signal carried everyone, else after a few signals without them
+        const bool everyone = r.ok && entries == count;
         for (size_t i = 0; i < members.size();) {
-            if (now - memberSeen[i] > kLobbyInterval * 4.0) {
+            if (everyone ? memberSeen[i] < now : now - memberSeen[i] > kLobbyInterval * 4.0) {
                 members.erase(members.begin() + static_cast<std::ptrdiff_t>(i));
                 memberSeen.erase(memberSeen.begin() + static_cast<std::ptrdiff_t>(i));
             } else {
@@ -387,7 +395,9 @@ void LockstepSession::Impl::clientReceive(const Address& from, Reader& r, Packet
     }
     case Packet::Disconnect: end("Host closed the session"); break;
     case Packet::Handoff: migrate("left"); break;
+    case Packet::HostPass:
     case Packet::Succession: {
+        if (type == Packet::HostPass && state != SessionState::Lobby) return;
         const u8 count = r.get<u8>();
         std::vector<Successor> list;
         for (u32 i = 0; r.ok && i < count; ++i) {
@@ -402,9 +412,17 @@ void LockstepSession::Impl::clientReceive(const Address& from, Reader& r, Packet
             if (r.ok) list.push_back(std::move(e));
         }
         if (!r.ok || list.empty()) return;
+        if (type == Packet::HostPass) {
+            if (list.size() < 2) return;
+            list[1].address = h.address;
+            successors = std::move(list);
+            followPass();
+            break;
+        }
         hostPlayer = list[0].player; // the host itself first
         list[0].address = h.address;
         successors = std::move(list);
+        takeSeat();
         break;
     }
     case Packet::TickRequest: {
@@ -459,6 +477,7 @@ void LockstepSession::Impl::clientUpdate() {
         migrate("timed out");
         if (host || state == SessionState::Ended) return;
     }
+    repeatPass();
     if (state == SessionState::Lobby) {
         if (now - h.lastControlSend >= 1.0) { // lobby keepalive signal (loadout/name/ready)
             sendConnect();

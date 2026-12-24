@@ -270,6 +270,7 @@ TEST_CASE(net, lobby_chat_rematch) {
     room.port = 12345;
     room.players = 1;
     room.maxPlayers = 4;
+    room.tag = "versus";
     const f64 until = nowSeconds() + 3.0;
     while (nowSeconds() < until && finder.rooms().empty()) {
         announcer.update(nowSeconds(), room);
@@ -277,8 +278,169 @@ TEST_CASE(net, lobby_chat_rematch) {
         other.update(nowSeconds());
         sleepSeconds(0.01);
     }
-    TEST_CHECK(finder.rooms().size() == 1 && finder.rooms()[0].hostName == "Host" &&
+    TEST_CHECK(finder.rooms().size() == 1 && finder.rooms()[0].hostName == "Host" && finder.rooms()[0].tag == "versus" &&
                finder.rooms()[0].address.port == 12345 && other.rooms().empty());
+}
+
+// Room management: moving and removing players, passing the host on, and the order the match starts in (UDP loopback)
+TEST_CASE(net, room_management) {
+    constexpr u16 kPort = 27937;
+    net::LockstepSession a, b, c;
+    a.setLocalName("A");
+    b.setLocalName("B");
+    c.setLocalName("C");
+    std::vector<net::LockstepSession*> all = {&a, &b, &c};
+    auto pump = [&](auto&& done, f64 seconds = 5.0) {
+        const f64 until = nowSeconds() + seconds;
+        while (nowSeconds() < until && !done()) {
+            for (net::LockstepSession* s : all) s->update(nowSeconds());
+            sleepSeconds(0.001);
+        }
+        return done();
+    };
+    auto loopback = [](u16 port) {
+        net::Address address;
+        net::startup();
+        TEST_CHECK(net::resolveAddress("127.0.0.1", port, address));
+        net::cleanup();
+        return address;
+    };
+    // Everyone in the room, in order: place, name, "*" for the host
+    auto places = [](const net::LockstepSession& s) {
+        std::string out;
+        for (const net::LobbyMember& m : s.lobbyMembers()) out += std::to_string(m.player) + m.name + (m.host ? "*" : "");
+        return out;
+    };
+    auto agree = [&](const std::string& want) {
+        return pump([&] { return std::all_of(all.begin(), all.end(), [&](net::LockstepSession* s) { return places(*s) == want; }); });
+    };
+    TEST_CHECK(a.host(kPort, 4, 2, true) && b.join(loopback(kPort)));
+    TEST_CHECK(pump([&] { return a.lobbyPlayerCount() == 2; }));
+    TEST_CHECK(c.join(loopback(kPort)));
+    TEST_CHECK(agree("0A*1B2C"));
+
+    // Only the host, only players who are there and places the room has
+    TEST_CHECK(!b.kickPlayer(2) && !b.passHost(2) && !b.movePlayer(1, 0));
+    TEST_CHECK(!a.kickPlayer(0) && !a.kickPlayer(3) && !a.passHost(0) && !a.passHost(3) && !a.movePlayer(3, 0) && !a.movePlayer(1, 4));
+
+    // Swapping with the host, then to an empty place: a place someone left is gone from everyone's list at once
+    TEST_CHECK(a.movePlayer(1, 0));
+    TEST_CHECK(agree("0B1A*2C"));
+    TEST_CHECK(pump([&] { return a.localPlayer() == 1 && b.localPlayer() == 0 && c.localPlayer() == 2; }));
+    TEST_CHECK(a.movePlayer(2, 3));
+    TEST_CHECK(pump([&] { return places(c).find("3C") != std::string::npos && c.lobbyMembers().size() == 3 && c.localPlayer() == 3; }, 1.0));
+
+    // The host goes to C, who only now learns it moved; A stays in its place as a player and chat goes on
+    TEST_CHECK(a.passHost(3) && !a.isHost());
+    TEST_CHECK(pump([&] { return c.isHost(); }));
+    TEST_CHECK(pump([&] { return c.lobbyMembers().size() == 3 && places(a) == places(c) && places(b) == places(c); }));
+    TEST_CHECK(places(c).find("0B1A") != std::string::npos && places(c).find("3C*") != std::string::npos);
+    TEST_CHECK(a.state() == net::SessionState::Lobby && b.state() == net::SessionState::Lobby && !a.passHost(0));
+    TEST_CHECK(a.sendChat("still here"));
+    TEST_CHECK(pump([&] { return !c.chatLog().empty() && !b.chatLog().empty() && b.chatLog().back().text == "still here"; }));
+
+    // The match keeps the order without gaps: B 0, A 1, C (the host) 2, each with its own loadout and input
+    TestCommand mine;
+    for (u32 i = 0; i < 3; ++i) {
+        mine.value = static_cast<i32>(10 + i);
+        TEST_CHECK(game::setLoadout(*all[i], mine));
+    }
+    TEST_CHECK(pump([&] {
+        TestCommand seen;
+        u32 right = 0;
+        for (const net::LobbyMember& m : c.lobbyMembers())
+            right += game::readLobbyLoadout(m, seen) && seen.value == (m.name == "A" ? 10 : m.name == "B" ? 11 : 12);
+        return right == 3;
+    }));
+    c.startMatch(5, 0);
+    TEST_CHECK(pump([&] { return a.state() == net::SessionState::Running && b.state() == net::SessionState::Running; }));
+    TEST_CHECK(b.localPlayer() == 0 && a.localPlayer() == 1 && c.localPlayer() == 2 && c.isHost());
+    for (net::LockstepSession* s : all) {
+        TEST_CHECK(s->playerCount() == 3);
+        TEST_CHECK(places(*s) == places(c));
+        for (u32 p = 0; p < 3; ++p) TEST_CHECK(s->loadout(p) == c.loadout(p) && !s->loadout(p).empty());
+    }
+    u32 next[3] = {};
+    u64 sum[3] = {};
+    auto play = [&](u32 ticks) {
+        return pump([&] {
+            bool done = true;
+            for (u32 i = 0; i < 3; ++i) {
+                while (all.size() > i && next[i] < ticks && all[i]->canExecute(next[i])) {
+                    const u32 t = next[i]++;
+                    for (u32 p = 0; p < 3; ++p) sum[i] = sum[i] * 31 + all[i]->inputs(t).players[p].bytes[0];
+                    all[i]->tickExecuted(t, sum[i]);
+                    net::PlayerInput in;
+                    in.bytes[0] = static_cast<u8>(100 + all[i]->localPlayer());
+                    all[i]->submitLocalInput(t + all[i]->inputDelay(), in);
+                }
+                done = done && (all.size() <= i || next[i] == ticks);
+            }
+            return done;
+        });
+    };
+    TEST_CHECK(play(30) && sum[0] == sum[1] && sum[1] == sum[2] && !c.desynced());
+    for (u32 p = 0; p < 3; ++p) TEST_CHECK(c.inputs(29).players[p].bytes[0] == 100 + p);
+
+    // Removed mid-match: the reason arrives, the others go on
+    TEST_CHECK(c.kickPlayer(0));
+    TEST_CHECK(pump([&] { return b.state() == net::SessionState::Ended; }));
+    TEST_CHECK(b.rejectInfo().reason == net::RejectReason::Kicked);
+    TEST_CHECK(pump([&] {
+        for (u32 i : {0u, 2u})
+            while (next[i] < 60 && all[i]->canExecute(next[i])) {
+                const u32 t = next[i]++;
+                all[i]->tickExecuted(t, t);
+                all[i]->submitLocalInput(t + all[i]->inputDelay(), {});
+            }
+        return next[0] == 60 && next[2] == 60;
+    }));
+    TEST_CHECK(!c.desynced() && !(c.connectedMask() & 1u) && !(a.connectedMask() & 1u));
+    c.returnToLobby();
+    TEST_CHECK(pump([&] { return a.state() == net::SessionState::Lobby; }));
+
+    // The same game can't come back; a new one can
+    b.reset();
+    TEST_CHECK(b.join(loopback(c.localPort())));
+    TEST_CHECK(pump([&] { return b.state() == net::SessionState::Ended; }));
+    TEST_CHECK(b.rejectInfo().reason == net::RejectReason::Kicked && c.lobbyPlayerCount() == 2);
+    net::LockstepSession d;
+    d.setLocalName("D");
+    all = {&a, &c, &d};
+    TEST_CHECK(d.join(loopback(c.localPort())));
+    TEST_CHECK(pump([&] { return c.lobbyPlayerCount() == 3 && d.state() == net::SessionState::Lobby; }));
+    TEST_CHECK(c.kickPlayer(d.localPlayer()));
+    TEST_CHECK(pump([&] { return d.state() == net::SessionState::Ended && a.lobbyMembers().size() == 2; }));
+}
+
+// The packets that pass the host on get lost: whoever still writes to the former host is told again, and everyone ends up with the same host
+TEST_CASE(net, room_pass_host_loss) {
+    constexpr u16 kPort = 27939;
+    net::NetConditions bad;
+    bad.lossPercent = 45.0f;
+    for (u32 round = 0; round < 3; ++round) {
+        net::LockstepSession a, b, c;
+        net::LockstepSession* all[3] = {&a, &b, &c};
+        a.setConditions(bad);
+        net::Address address;
+        net::startup();
+        TEST_CHECK(net::resolveAddress("127.0.0.1", kPort, address));
+        net::cleanup();
+        auto pump = [&](auto&& done) {
+            const f64 until = nowSeconds() + 9.0; // under the lobby timeout: not the ordinary migration
+            while (nowSeconds() < until && !done()) {
+                for (net::LockstepSession* s : all) s->update(nowSeconds());
+                sleepSeconds(0.001);
+            }
+            return done();
+        };
+        TEST_CHECK(a.host(kPort, 3, 2, true) && b.join(address) && c.join(address));
+        TEST_CHECK(pump([&] { return b.lobbyMembers().size() == 3 && c.lobbyMembers().size() == 3; }));
+        const u32 to = c.localPlayer();
+        TEST_CHECK(a.passHost(to));
+        TEST_CHECK(pump([&] { return c.isHost() && c.lobbyPlayerCount() == 3 && b.hostAddress().port == c.localPort() && a.hostAddress().port == c.localPort(); }));
+        TEST_CHECK(!a.isHost() && !b.isHost());
+    }
 }
 
 // Packet encryption (net/Secure.h): the handshake and packets pass with the same room secret; another secret, a plain peer and a tampered or

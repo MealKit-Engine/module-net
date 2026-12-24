@@ -157,6 +157,13 @@ public:
     InputKind localInputKind() const override;
     // People in the lobby (player index order, including the host). During a match, the list at start
     const std::vector<LobbyMember>& lobbyMembers() const override;
+    // Room management (Session.h). Kicked games are known by their session token and address. passHost: the others are told who and where the new host
+    // is, so between direct UDP peers it works where host migration does (they can reach each other)
+    bool kickPlayer(u32 player) override;
+    bool passHost(u32 player) override;
+    bool movePlayer(u32 player, u32 to) override;
+    // Direct UDP: the port my socket is on (a room that changed hosts is joined at the new host's). 0 for other transports
+    u16 localPort() const;
     // Host only: lobby → running. Sends seed and matchData (match setting decided by the game) to everyone.
     void startMatch(u64 seed, u32 matchData) override;
     // Host only: running → lobby (after the results screen). Clients also return to the lobby and everyone's ready is cleared. The next startMatch is a new match

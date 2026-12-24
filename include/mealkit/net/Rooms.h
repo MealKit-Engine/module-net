@@ -27,6 +27,7 @@ struct RoomAnnouncement {
     u64 contentHash = 0;
     u16 port = 0;         // lockstep session port
     u8 players = 0, maxPlayers = 0;
+    std::string tag;      // the game's own word for the room (its mode; up to 64 bytes). Empty from a host whose engine has none
 };
 
 struct Room : RoomAnnouncement {

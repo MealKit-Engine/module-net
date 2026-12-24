@@ -56,6 +56,8 @@ inline constexpr f64 kSuccessionInterval = 1.0; // host: interval for sending th
 inline constexpr f64 kHostLost = 3.0;           // client: if the host is silent this long while the match is flowing, hand over to the successor (lobby/loading use kTimeout)
 inline constexpr f64 kMigrateHold = 1.0;        // new host: time to wait for other peers' further confirmed ticks (doesn't confirm on its own meanwhile)
 inline constexpr f64 kTickRequestInterval = 0.1;
+inline constexpr f64 kPassRepeat = 3.0;         // former host: how long HostPass is repeated (those who have it ignore it)
+inline constexpr f64 kPassInterval = 0.2;
 inline constexpr f64 kUpdateGap = 0.5;          // client: if the gap between updates is longer than this (I was stalled), that time isn't counted as silence
 
 // Whether a peer computes the same simulation: its determinism group, or a pair verified to give the same per-tick hashes
@@ -90,6 +92,7 @@ enum class Packet : u8 {
     TickFill,    // client → new host: [match][first tick u32][count u8] per tick kMaxPlayers × input + commands
     Voice,       // voice chat packet, opaque to the session: [slot u8][...]. Client → host (slot ignored), host → client (slot = speaker). Never touches the match
     VoiceMute,   // host → client: "you are muted in voice chat", repeated every second while it holds; no packet for 3.5 s means unmuted
+    HostPass,    // host → client, lobby: another player is the host from now on. A succession list with the new host first and the old one second
 };
 using Reject = RejectReason;
 
@@ -97,6 +100,7 @@ inline constexpr u8 kMemberReady = 1;
 inline constexpr u8 kMemberHost = 2;
 inline constexpr u8 kMemberInputShift = 2; // bits 2..3: InputKind
 inline constexpr u8 kMemberInputMask = 3;
+inline constexpr u8 kMemberSeated = 16; // same in every entry: the room keeps its player order when a match starts (movePlayer, passHost)
 
 inline u8 inputBits(InputKind kind) { return static_cast<u8>(static_cast<u8>(kind) << kMemberInputShift); }
 inline InputKind inputOf(u8 flags) {
@@ -115,6 +119,7 @@ inline const char* rejectText(Reject r) {
     case Reject::Content: return "Host uses different game data";
     case Reject::Input: return "Host only takes players with its input kind";
     case Reject::Crossplay: return "Crossplay is off and the host runs another operating system";
+    case Reject::Kicked: return "The host removed you from the room";
     case Reject::None: break;
     }
     return "Connection rejected";
@@ -248,6 +253,12 @@ struct Departed {
     std::string name;
 };
 
+// Host: someone the host removed (kickPlayer). The token keeps that game out, the address answers what it still sends
+struct Kicked {
+    u64 token = 0;
+    Address address;
+};
+
 struct Command {
     u32 seq = 0;   // client: send sequence number
     u8 player = 0; // host: player who sent it
@@ -371,6 +382,7 @@ struct LockstepSession::Impl {
     u32 requiredFrom[kMaxPlayers] = {}; // host: waits for this player's input from this tick (kNoTick: doesn't wait, empty input)
     u32 width = 1;                      // host: number of players carried in bundles (highest index ever used + 1)
     std::vector<Departed> departed;     // host
+    std::vector<Kicked> kicked;         // host
     bool snapshotWanted = false;        // host: asks the game for a snapshot
     std::deque<TickInputs> joinLog;     // host: confirmed ticks to send to catching-up players (including those pushed out of the ring buffer)
     u32 joinLogBase = 0;
@@ -393,6 +405,11 @@ struct LockstepSession::Impl {
     f64 lastUpdate = -1.0;              // client: time of the last update
     bool matchFlowing = false;          // client: ticks have arrived in bundles this match (use the short host timeout)
     u32 migrations = 0;
+    u16 port = 0;                       // direct UDP: my socket's
+    bool seated = false;                // the lobby's order holds in the match too (without it the host becomes player 0)
+    std::vector<u8> passPacket;         // former host: the HostPass it sent, repeated for kPassRepeat and then to anyone who still writes to it as the host
+    std::vector<Address> passTargets;
+    f64 passStart = 0.0, passSent = 0.0;
 
     HashEntry hashes[kTickWindow];
     u32 latestHashTick = kNoTick;
@@ -470,6 +487,13 @@ struct LockstepSession::Impl {
     // Smallest empty player index (reuses the index of someone who left the lobby)
     u8 freePlayerId() const;
 
+    // Lobby: the index for someone who comes in. Their old one if they left mid-match and it's free, else the smallest that nobody has
+    u8 lobbyPlayerId(u64 token);
+
+    bool isKicked(const Address& from, u64 token) const;
+
+    void sortPeers();
+
     void rebuildMembers();
 
     void sendAccept(const Peer& p);
@@ -507,6 +531,9 @@ struct LockstepSession::Impl {
     // still joining are listed like disconnected ones, so nobody hands over to them). If not everything fits, only the front part
     void sendSuccession();
 
+    // Host, lobby: hands the room to this client and goes on as a client in the same place
+    void passTo(size_t index);
+
     // New host: asks the peer with the furthest confirmed tick for the missing ticks
     void requestTicks();
 
@@ -536,6 +563,15 @@ struct LockstepSession::Impl {
 
     // The host left/went silent: attach to the next person on the succession list or become the host myself
     void migrate(const char* why);
+
+    // Client, lobby: my place as the succession list has it (the host may have moved me: the accept packet that says so can come later)
+    void takeSeat();
+
+    // Client: the host passed the room on (HostPass; successors has the new host first)
+    void followPass();
+
+    // Former host: HostPass again
+    void repeatPass();
 
     void becomeHost(u8 oldHost);
 
