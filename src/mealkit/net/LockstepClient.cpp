@@ -35,6 +35,7 @@ void LockstepSession::Impl::sendConnect() {
     w.put(localToken);
     w.text(platformName());
     w.put(static_cast<u8>(crossplay ? 1 : 0));
+    w.put(installId);
     send(peers[0].address, w);
 }
 

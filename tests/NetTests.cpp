@@ -411,6 +411,23 @@ TEST_CASE(net, room_management) {
     TEST_CHECK(pump([&] { return c.lobbyPlayerCount() == 3 && d.state() == net::SessionState::Lobby; }));
     TEST_CHECK(c.kickPlayer(d.localPlayer()));
     TEST_CHECK(pump([&] { return d.state() == net::SessionState::Ended && a.lobbyMembers().size() == 2; }));
+
+    // A game with an install id is known by it after a restart (another session, another port); one with another id isn't
+    net::LockstepSession e, again, other;
+    e.setInstallId(77), again.setInstallId(77), other.setInstallId(78);
+    all = {&a, &c, &e};
+    TEST_CHECK(e.join(loopback(c.localPort())));
+    TEST_CHECK(pump([&] { return c.lobbyPlayerCount() == 3 && e.state() == net::SessionState::Lobby; }));
+    TEST_CHECK(c.kickPlayer(e.localPlayer()));
+    TEST_CHECK(pump([&] { return e.state() == net::SessionState::Ended; }));
+    again.reset(); // keeps the id
+    all = {&a, &c, &again};
+    TEST_CHECK(again.join(loopback(c.localPort())));
+    TEST_CHECK(pump([&] { return again.state() == net::SessionState::Ended; }));
+    TEST_CHECK(again.rejectInfo().reason == net::RejectReason::Kicked && c.lobbyPlayerCount() == 2);
+    all = {&a, &c, &other};
+    TEST_CHECK(other.join(loopback(c.localPort())));
+    TEST_CHECK(pump([&] { return c.lobbyPlayerCount() == 3 && other.state() == net::SessionState::Lobby; }));
 }
 
 // The packets that pass the host on get lost: whoever still writes to the former host is told again, and everyone ends up with the same host

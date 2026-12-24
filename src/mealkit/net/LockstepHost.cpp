@@ -30,8 +30,10 @@ u8 LockstepSession::Impl::lobbyPlayerId(u64 token) {
     return id;
 }
 
-bool LockstepSession::Impl::isKicked(const Address& from, u64 token) const {
-    return std::any_of(kicked.begin(), kicked.end(), [&](const Kicked& k) { return (token != 0 && k.token == token) || k.address == from; });
+bool LockstepSession::Impl::isKicked(const Address& from, u64 token, u64 install) const {
+    return std::any_of(kicked.begin(), kicked.end(), [&](const Kicked& k) {
+        return (install != 0 && k.install == install) || (token != 0 && k.token == token) || k.address == from;
+    });
 }
 
 void LockstepSession::Impl::sortPeers() {
@@ -287,7 +289,7 @@ void LockstepSession::Impl::sendSnapshot(Peer& p) {
 void LockstepSession::Impl::hostReceive(const Address& from, Reader& r, Packet type) {
     Peer* peer = findPeer(from);
     if (peer) peer->lastRecv = now;
-    if (!peer && type != Packet::ConnectRequest && type != Packet::Disconnect && isKicked(from, 0)) { // it missed the notice
+    if (!peer && type != Packet::ConnectRequest && type != Packet::Disconnect && isKicked(from, 0, 0)) { // it missed the notice
         sendReject(from, Reject::Kicked);
         return;
     }
@@ -310,7 +312,8 @@ void LockstepSession::Impl::hostReceive(const Address& from, Reader& r, Packet t
         const std::string platform = r.text(16);
         const bool peerCrossplay = r.get<u8>() != 0;
         if (!r.ok) return;
-        if (!peer && isKicked(from, token)) {
+        const u64 install = r.remaining() >= sizeof(u64) ? r.get<u64>() : 0; // an older game sends none: it still hears why it can't join
+        if (!peer && isKicked(from, token, install)) {
             sendReject(from, Reject::Kicked);
             return;
         }
@@ -363,6 +366,7 @@ void LockstepSession::Impl::hostReceive(const Address& from, Reader& r, Packet t
             peer = findPeer(from);
             MEALKIT_INFO("Player joined from %s (%zu/%u)", from.toString().c_str(), peers.size() + hostSlots(), maxPlayers);
         }
+        peer->install = install;
         rttSample(*peer, hostEcho);
         if (state == SessionState::Lobby) { // new values every lobby signal
             peer->loadout = std::move(loadout);
