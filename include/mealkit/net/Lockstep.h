@@ -158,8 +158,10 @@ public:
     // People in the lobby (player index order, including the host). During a match, the list at start
     const std::vector<LobbyMember>& lobbyMembers() const override;
     // A number this copy of the game keeps between runs (game::installId), before host/join: a player the host removed is known by it after
-    // a restart, from any address. Only the host sees it. 0 = none
+    // a restart, from any address. Only the host sees it; the others get LobbyMember::person, made from it. 0 = none
     void setInstallId(u64 id);
+    // My platform user id (online::Service::localUserId), before an online room. The host knows everyone else's from where their packets come. 0 = none
+    void setUserId(u64 id);
     // Several players on this PC (Session.h), also in a network room: they share this peer's connection. Joining needs room for all of them; a
     // dedicated server has none. Not possible while a match runs: the number is chosen in the lobby
     u32 localPlayerCount() const override;

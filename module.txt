@@ -3,10 +3,10 @@
 @format module 1
 type engine
 name net
-version 0.1.15
+version 0.1.16
 engine 0.9
 kind sim
 layer core
-requires session 0.1.8
+requires session 0.1.9
 tags net
 summary Lockstep sessions, sockets, LAN rooms, relays, host migration

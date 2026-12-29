@@ -127,6 +127,20 @@ inline const char* rejectText(Reject r) {
     return "Connection rejected";
 }
 
+// LobbyMember::person: the platform's id, else a hash of the install id (which only the host may see: it is what keeps a removed player out)
+inline u64 personOf(u64 userId, u64 install) {
+    if (userId != 0) return userId;
+    if (install == 0) return 0;
+    // One way: half of the hash's bits are thrown away, so many install ids give the same person
+    Hasher h;
+    h.word(0x6D6B706572736F6Eull); // "mkperson"
+    h.word(install);
+    Hasher folded;
+    folded.word((h.value ^ (h.value >> 32)) & 0xFFFFFFFFull);
+    const u64 person = folded.value;
+    return person ? person : 1;
+}
+
 struct Writer {
     u8 data[kMaxPacket];
     u32 size = 0;
@@ -238,6 +252,7 @@ struct Peer {
     bool chatAckDirty = false;  // host: needs to acknowledge received chat
     u64 token = 0;              // host: this client's session token (finds the same slot on reconnect)
     u64 install = 0;            // host: this client's install id (kickPlayer)
+    u64 person = 0;             // host: LobbyMember::person
     // Host, late join: receiving the snapshot (late && !started) or catching up on confirmed ticks (catchUp)
     bool late = false;
     bool catchUp = false;
@@ -402,6 +417,7 @@ struct LockstepSession::Impl {
     // Late join/reconnect
     u64 localToken = 0;                 // this session object's token (survives reset)
     u64 installId = 0;                  // setInstallId (survives reset)
+    u64 userId = 0;                     // setUserId (survives reset)
     u32 connected = 0;                  // connection bits as of executed ticks
     u32 requiredFrom[kMaxPlayers] = {}; // host: waits for this player's input from this tick (kNoTick: doesn't wait, empty input)
     u32 width = 1;                      // host: number of players carried in bundles (highest index ever used + 1)
