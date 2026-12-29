@@ -86,7 +86,7 @@ enum class Packet : u8 {
     Roster,    // host → client: roster during the match (same shape as the lobby signal: name/ping, doesn't return to the lobby)
     Snapshot,    // host → late joiner: compressed world snapshot chunk [match][offset u32][size u16][bytes]
     SnapshotAck, // late joiner → host: number of bytes received contiguously from the start
-    Succession,  // host → client: succession list [count u8]{index u8, connected u8, token u64, name, ip u32, port u16, user id u64} (host itself first)
+    Succession,  // host → client: succession list [count u8]{index u8, connected u8 (bits 1..: guest number), token u64, name, ip u32, port u16, user id u64} (host itself first)
     Handoff,     // host → client: the host is leaving, hand over per the succession list (instead of Disconnect)
     TickRequest, // new host → client: [match][from this tick] send me the confirmed ticks you have
     TickFill,    // client → new host: [match][first tick u32][count u8] per tick kMaxPlayers × input + commands
@@ -101,6 +101,8 @@ inline constexpr u8 kMemberHost = 2;
 inline constexpr u8 kMemberInputShift = 2; // bits 2..3: InputKind
 inline constexpr u8 kMemberInputMask = 3;
 inline constexpr u8 kMemberSeated = 16; // same in every entry: the room keeps its player order when a match starts (movePlayer, passHost)
+
+inline constexpr u8 kMemberGuest = 32; // plays on another member's PC: the owners' indices follow at the end of the packet
 
 inline u8 inputBits(InputKind kind) { return static_cast<u8>(static_cast<u8>(kind) << kMemberInputShift); }
 inline InputKind inputOf(u8 flags) {
@@ -197,9 +199,23 @@ struct Slot {
     TickInputs inputs{};
 };
 
+// Another player on a peer's PC (session::Session::setLocalPlayers). Shares the peer's connection, readiness and fate
+struct Guest {
+    u8 player = session::kNoPlayer; // kNoPlayer: no place in the room (yet)
+    std::string name;
+    std::vector<u8> loadout;
+    bool ownLoadout = false; // my own guests: false = a copy of my loadout
+};
+
 struct Peer {
     Address address;
     u8 playerId = 0;
+    std::vector<Guest> guests; // host: the others on this client's PC, all with a place
+    u32 mask() const { // host: bits of everyone on this client's PC
+        u32 bits = 1u << playerId;
+        for (const Guest& g : guests) bits |= 1u << g.player;
+        return bits;
+    }
     f64 lastRecv = -1.0;
     f64 lastSend = -1.0;
     f64 lastControlSend = -1.0; // join request / lobby / start packets
@@ -245,6 +261,7 @@ struct Successor {
     u64 token = 0;
     std::string name;
     Address address;
+    u8 guest = 0; // 0: that PC's first player, 1..: its other players (same token). Listed after the first players
 };
 
 // Host: someone who disconnected mid-match (gets the same slot on rejoin)
@@ -252,6 +269,7 @@ struct Departed {
     u8 playerId = 0;
     u64 token = 0;
     std::string name;
+    u8 guest = 0; // as in Successor
 };
 
 // Host: someone the host removed (kickPlayer). The install id and the token keep that game out, the address answers what it still sends
@@ -263,7 +281,7 @@ struct Kicked {
 
 struct Command {
     u32 seq = 0;   // client: send sequence number
-    u8 player = 0; // host: player who sent it
+    u8 player = 0; // host: player who sent it / client: local index (0 = me, 1.. = my guests)
     u8 size = 0;
     u8 data[kMaxCommandBytes];
 };
@@ -299,8 +317,11 @@ struct LockstepSession::Impl {
     u32 playerCount = 1;
     u32 lobbyCount = 0;
     u8 localPlayer = 0;
+    std::vector<Guest> guests; // the other players on this PC (setLocalPlayers); those with a place come first
+    u32 localSeats() const;    // me and my guests who have a place
+    u8 localSeat(u32 index) const { return index == 0 ? localPlayer : guests[index - 1].player; }
+    u32 localMask() const;
     bool dedicated = false;             // host: a headless server that holds slot 0 without playing (hostDedicated)
-    u32 hostSlots() const { return dedicated ? 0u : 1u; } // player slots the host itself takes
     u64 seed = 0;
     u32 matchData = 0;
     u32 inputDelay = 3;
@@ -333,14 +354,14 @@ struct LockstepSession::Impl {
     AutoDelay autoDelay;
     f64 lastDelayCheck = 0.0, lastDelayChange = 0.0;
     bool delayChangePending = false; // host: the delay change command sent hasn't executed yet
-    PlayerInput lastLocalInput;      // fills empty ticks when the delay grows
+    PlayerInput lastLocalInput[session::kMaxLocalPlayers]; // fills empty ticks when the delay grows
     u32 matchIndex = 0; // number of matches started (decided by the host, announced via start/lobby packets)
 
     Slot slots[kTickWindow];
     u32 finalNext = 0;    // end of confirmed ticks (unconfirmed from this tick)
     u32 executedNext = 0; // next tick to run
 
-    PlayerInput localInputs[kTickWindow]; // client: kept until the host acknowledges
+    PlayerInput localInputs[kTickWindow][session::kMaxLocalPlayers]; // by local index, client: kept until the host acknowledges
     std::deque<Command> outCommands;      // client: kept until the host acknowledges (re-sent in every input packet)
     u32 nextCommandSeq = 0;
     std::vector<Command> pendingCommands; // host: in received order, put in the next confirmed tick
@@ -489,9 +510,19 @@ struct LockstepSession::Impl {
 
     // Smallest empty player index (reuses the index of someone who left the lobby)
     u8 freePlayerId() const;
+    // Host: bits of the places someone has now (a dedicated server's own too), and how many players that is
+    u32 seatMask() const;
+    u32 seatCount() const;
+    // Host: gives the players on this client's PC places, as far as the room has space. True if anything about the places changed
+    bool seatGuests(Peer& p, const std::vector<Guest>& wanted);
+    void seatOwnGuests();
+    std::vector<u8> guestLoadout(const Guest& g) const { return g.ownLoadout ? g.loadout : localLoadout; }
+    // Client: my guests' places as the host sent them
+    void readGuestSeats(Reader& r);
+    void writeGuestSeats(Writer& w, const Peer& p) const;
 
     // Lobby: the index for someone who comes in. Their old one if they left mid-match and it's free, else the smallest that nobody has
-    u8 lobbyPlayerId(u64 token);
+    u8 lobbyPlayerId(u64 token, u8 guest = 0);
 
     bool isKicked(const Address& from, u64 token, u64 install) const;
 
@@ -520,7 +551,7 @@ struct LockstepSession::Impl {
     void hostChat();
 
     // Mid-match join: disconnected players (same token, otherwise same name) get their slot, otherwise an empty slot. Ask the game for a snapshot and send from the next update
-    Peer* acceptLate(const Address& from, u64 token, const std::string& name, const std::vector<u8>& loadout);
+    Peer* acceptLate(const Address& from, u64 token, const std::string& name, const std::vector<u8>& loadout, const std::vector<Guest>& wanted);
 
     // Host → late joiner: unacknowledged snapshot chunks up to the window size. If acknowledgement stalls, resend from the acknowledged point
     void sendSnapshot(Peer& p);

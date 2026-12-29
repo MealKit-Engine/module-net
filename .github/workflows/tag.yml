@@ -1,0 +1,49 @@
+# Creates a version tag when asked (Actions > Tag > Run workflow). It only ever adds one: a tag that exists is never moved or deleted.
+#   gh api -X POST repos/<owner>/<repo>/actions/workflows/tag.yml/dispatches -f ref=main -f 'inputs[tag]=v1.2.3' -f 'inputs[commit]=<full commit id>'
+# The same file in every repository that gets version tags; the master copy is template/.github/workflows/tag.yml in MealKit-Modules.
+name: Tag
+run-name: Tag ${{ inputs.tag }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Version tag, such as v1.2.3
+        required: true
+      commit:
+        description: Full id (40 characters) of the commit, which must be merged already
+        required: true
+
+permissions:
+  contents: write # for the tag
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.event.repository.default_branch }}
+          TAG: ${{ inputs.tag }}
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          repo="repos/$GITHUB_REPOSITORY"
+          [[ "$TAG" =~ ^v[0-9]+(\.[0-9]+){0,2}$ ]] || fail "The tag has to look like v1.2.3"
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || fail "The commit has to be a full id of 40 characters"
+
+          # matching-refs answers with an empty list, not an error, when there is no such tag; it also lists v1.2.30 for v1.2.3
+          found=$(gh api "$repo/git/matching-refs/tags/$TAG" --jq ".[] | select(.ref == \"refs/tags/$TAG\") | .ref")
+          if [ -n "$found" ]; then
+            current=$(gh api "$repo/commits/$TAG" --jq .sha)
+            [ "$current" = "$COMMIT" ] || fail "$TAG exists already, at $current. It stays there: use a new version"
+            echo "$TAG is already at $COMMIT: nothing to do"
+            exit 0
+          fi
+
+          status=$(gh api "$repo/compare/$BRANCH...$COMMIT" --jq .status) || fail "$COMMIT is not in this repository"
+          [ "$status" = behind ] || [ "$status" = identical ] || fail "$COMMIT is not merged into $BRANCH"
+
+          # Creating a ref fails when the tag exists, so two runs at once can't move it either
+          gh api -X POST "$repo/git/refs" -f "ref=refs/tags/$TAG" -f "sha=$COMMIT" --jq '"Created \(.ref) at \(.object.sha)"'

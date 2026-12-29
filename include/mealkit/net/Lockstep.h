@@ -160,6 +160,13 @@ public:
     // A number this copy of the game keeps between runs (game::installId), before host/join: a player the host removed is known by it after
     // a restart, from any address. Only the host sees it. 0 = none
     void setInstallId(u64 id);
+    // Several players on this PC (Session.h), also in a network room: they share this peer's connection. Joining needs room for all of them; a
+    // dedicated server has none. Not possible while a match runs: the number is chosen in the lobby
+    u32 localPlayerCount() const override;
+    u8 localPlayerAt(u32 index) const override;
+    bool setLocalPlayers(u32 count) override;
+    void setLocalNameAt(u32 index, const std::string& name) override;
+    bool setLocalLoadoutAt(u32 index, const void* data, u32 size) override;
     // Room management (Session.h). Kicked games are known by their install id, session token and address. passHost: the others are told who and where the new host
     // is, so between direct UDP peers it works where host migration does (they can reach each other)
     bool kickPlayer(u32 player) override;
@@ -212,8 +219,10 @@ public:
     bool catchingUp() const override;
     // Submits local input for tick (executed tick + inputDelay).
     void submitLocalInput(u32 tick, const PlayerInput& input) override;
+    void submitLocalInputs(u32 tick, const PlayerInput* inputs, u32 count) override;
     // Sends a confirmed command (only when Running, size 1..kMaxCommandBytes). It goes into the next tick the host confirms. false if the queue is full.
     bool submitCommand(const void* data, u32 size) override;
+    bool submitCommandAt(u32 index, const void* data, u32 size) override;
 
     // Chat (lobby/mid-match, outside ticks): sends one line (cut to kMaxChatBytes). The host distributes to everyone in order, resending until acknowledged.
     // false for empty lines or sending faster than kChatInterval. Not included in input recordings/replays
