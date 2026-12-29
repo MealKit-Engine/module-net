@@ -175,6 +175,7 @@ void LockstepSession::Impl::becomeHost(u8 oldHost) {
             if (member.player == e.player) {
                 p.loadout = member.loadout;
                 p.input = member.input;
+                p.person = member.person;
             }
         next.push_back(std::move(p));
     }

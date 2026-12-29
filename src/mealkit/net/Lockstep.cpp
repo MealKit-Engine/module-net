@@ -264,6 +264,8 @@ void LockstepSession::Impl::addChat(u8 player, const std::string& name, const st
     entry.player = player;
     entry.name = name;
     entry.text = text;
+    for (const LobbyMember& member : members)
+        if (member.player == player) entry.person = member.person;
     chatLog.push_back(std::move(entry));
     if (chatLog.size() > kChatLogSize) chatLog.erase(chatLog.begin());
 }
@@ -300,6 +302,7 @@ u64 LockstepSession::contentHash() const { return m->contentHash; }
 void LockstepSession::setAcceptOtherBuilds(bool accept) { m->acceptOtherBuilds = accept; }
 void LockstepSession::setConditions(const NetConditions& conditions) { m->conditions = conditions; }
 void LockstepSession::setInstallId(u64 id) { m->installId = id; }
+void LockstepSession::setUserId(u64 id) { m->userId = id; }
 void LockstepSession::setEncryption(bool enabled) { m->encrypt = enabled; }
 bool LockstepSession::encryption() const { return m->encrypt; }
 void LockstepSession::setRoomSecret(const std::string& secret) { m->roomSecret = secret; }
@@ -684,6 +687,7 @@ void LockstepSession::reset() {
     for (Guest& g : fresh->guests) g.player = session::kNoPlayer;
     fresh->localToken = m->localToken; // same person: rejoining gets the old slot
     fresh->installId = m->installId;
+    fresh->userId = m->userId;
     delete m;
     m = fresh;
 }

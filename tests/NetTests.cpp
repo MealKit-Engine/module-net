@@ -198,6 +198,8 @@ TEST_CASE(net, lobby_chat_rematch) {
     net::LockstepSession host, client;
     host.setLocalName("Host");
     client.setLocalName("Guest");
+    host.setInstallId(11);
+    client.setInstallId(22);
     TEST_CHECK(host.host(kPort, 4, 2, true));
     TestCommand pick;
     pick.value = 7;
@@ -224,6 +226,12 @@ TEST_CASE(net, lobby_chat_rematch) {
     }, 5.0));
     TestCommand seen;
     TEST_CHECK(game::readLobbyLoadout(client.lobbyMembers()[1], seen) && seen.value == 7);
+    // Who they are: the same for everyone, two people differ, and not the install id itself
+    for (u32 i = 0; i < 2; ++i) {
+        const u64 person = host.lobbyMembers()[i].person;
+        TEST_CHECK(person != 0 && person != 11 && person != 22 && person == client.lobbyMembers()[i].person);
+    }
+    TEST_CHECK(host.lobbyMembers()[0].person != host.lobbyMembers()[1].person);
     // Chat: both receive in the same order (the client's own comes back via the host)
     TEST_CHECK(client.sendChat("hi") && host.sendChat("hello"));
     TEST_CHECK(!host.sendChat("too fast")); // kChatInterval
@@ -233,6 +241,8 @@ TEST_CASE(net, lobby_chat_rematch) {
         TEST_CHECK(s->chatLog()[0].text == "hello" || s->chatLog()[1].text == "hello");
     }
     TEST_CHECK(host.chatLog()[0].name == (host.chatLog()[0].text == "hi" ? "Guest" : "Host"));
+    for (net::LockstepSession* s : sessions)
+        for (const session::ChatMessage& line : s->chatLog()) TEST_CHECK(line.person == host.lobbyMembers()[line.text == "hi" ? 1 : 0].person);
     // Two matches: start → a few ticks → to the lobby (the client returns too and ready is cleared) → start again
     for (u32 match = 1; match <= 2; ++match) {
         host.startMatch(match, 0);

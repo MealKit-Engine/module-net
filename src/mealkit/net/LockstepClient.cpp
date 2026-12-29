@@ -216,6 +216,7 @@ void LockstepSession::Impl::clientReceive(const Address& from, Reader& r, Packet
         lobbyCount = count;
         maxPlayers = maxP;
         std::vector<u8> guestPlayers; // their owners come after all entries
+        std::vector<u8> entryPlayers; // and then who everyone is
         for (u32 i = 0; i < entries; ++i) {
             LobbyMember entry;
             entry.player = r.get<u8>();
@@ -231,6 +232,7 @@ void LockstepSession::Impl::clientReceive(const Address& from, Reader& r, Packet
             entry.guest = (flags & kMemberGuest) != 0;
             entry.owner = entry.player;
             if (entry.guest) guestPlayers.push_back(entry.player);
+            entryPlayers.push_back(entry.player);
             entry.input = inputOf(flags);
             seated = (flags & kMemberSeated) != 0;
             size_t at = 0;
@@ -246,6 +248,12 @@ void LockstepSession::Impl::clientReceive(const Address& from, Reader& r, Packet
             const u8 owner = r.get<u8>();
             for (LobbyMember& member : members)
                 if (r.ok && member.player == player) member.owner = owner;
+        }
+        for (const u8 player : entryPlayers) {
+            if (!r.ok || r.remaining() < sizeof(u64)) break;
+            const u64 person = r.get<u64>();
+            for (LobbyMember& member : members)
+                if (member.player == player) member.person = person;
         }
         // People who left or moved: gone at once when the signal carried everyone, else after a few signals without them
         const bool everyone = r.ok && entries == count;
