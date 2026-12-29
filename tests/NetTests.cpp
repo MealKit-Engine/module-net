@@ -29,6 +29,7 @@
 #include "mealkit/net/Lockstep.h"
 #include "mealkit/net/Secure.h"
 #include "mealkit/net/Rooms.h"
+#include "mealkit/session/LocalSession.h"
 #include "mealkit/platform/Socket.h"
 #include "mealkit/core/Reflect.h"
 #include "mealkit/core/TextFormat.h"
@@ -829,6 +830,195 @@ TEST_CASE(net, late_joiner_host_migration) {
         joining.s.shutdown();
         second.s.shutdown();
     }
+}
+
+// Several players on one PC (setLocalPlayers): offline on both sessions, and in a network room with places, inputs, commands, loadouts and delay
+// changes of their own; leaving, coming back, host migration and removal take the whole PC
+TEST_CASE(net, local_players) {
+    auto solo = [](auto& s) {
+        TEST_CHECK(s.localPlayerCount() == 1 && !s.setLocalPlayers(0) && !s.setLocalPlayers(session::kMaxLocalPlayers + 1));
+        s.setLocalName("Mina");
+        TEST_CHECK(s.setLocalPlayers(3) && s.openOffline());
+        s.setLocalNameAt(2, "Jo");
+        const u8 mine[] = {7}, jo[] = {9};
+        TEST_CHECK(s.setLocalLoadout(mine, 1) && s.setLocalLoadoutAt(2, jo, 1) && !s.setLocalLoadoutAt(3, jo, 1));
+        s.update(1.0);
+        TEST_CHECK(s.lobbyMembers().size() == 3 && s.lobbyMembers()[1].name == "Mina (2)" && s.lobbyMembers()[2].name == "Jo");
+        TEST_CHECK(!s.lobbyMembers()[0].guest && s.lobbyMembers()[2].guest && s.lobbyMembers()[2].owner == 0);
+        s.startMatch(1, 0);
+        TEST_CHECK(s.playerCount() == 3 && s.localPlayerMask() == 7u && !s.setLocalPlayers(2));
+        TEST_CHECK(s.loadout(0)[0] == 7 && s.loadout(1)[0] == 7 && s.loadout(2)[0] == 9);
+        TestCommand c;
+        c.value = 5;
+        u8 bytes[64];
+        const u32 size = 4 + static_cast<u32>(sizeof(c.value)); // any bytes: read back below
+        std::memset(bytes, 0xAB, sizeof(bytes));
+        TEST_CHECK(s.submitCommandAt(2, bytes, size) && s.submitCommand(bytes, 1) && !s.submitCommandAt(3, bytes, 1));
+        s.tickExecuted(0, 0);
+        net::PlayerInput in[3];
+        for (u8 i = 0; i < 3; ++i) in[i].bytes[0] = static_cast<u8>(20 + i);
+        s.submitLocalInputs(1, in, 3);
+        TEST_CHECK(s.canExecute(1));
+        for (u32 i = 0; i < 3; ++i) TEST_CHECK(s.inputs(1).players[i].bytes[0] == 20 + i);
+        std::string senders;
+        net::forEachCommand(s.inputs(1), [&](u8 player, const u8*, u32 n) { senders += std::to_string(player) + ":" + std::to_string(n) + " "; });
+        TEST_CHECK(senders == "0:1 2:8 ");
+        s.submitLocalInput(2, in[0]); // one input: the others stand still
+        TEST_CHECK(s.canExecute(2) && s.inputs(2).players[0].bytes[0] == 20 && s.inputs(2).players[1].bytes[0] == 0);
+        TEST_CHECK(s.requestInputDelay(4)); // the ticks in between get everyone's last input
+        s.submitLocalInputs(3, in, 3);
+        s.tickExecuted(3, 0);
+        TEST_CHECK(s.inputDelay() == 4 && s.canExecute(6) && s.inputs(6).players[2].bytes[0] == 22);
+        s.returnToLobby();
+        TEST_CHECK(s.setLocalPlayers(1));
+        s.startMatch(2, 0);
+        TEST_CHECK(s.playerCount() == 1 && s.localPlayerCount() == 1);
+    };
+    {
+        session::LocalSession local;
+        solo(local);
+        net::LockstepSession lockstep;
+        solo(lockstep);
+    }
+
+    // Everyone's input says who and when, the "world" sums what each peer saw
+    struct Node {
+        net::LockstepSession s;
+        u32 next = 0;
+        u64 sum = 0;
+        u32 wrong = 0;          // inputs of connected players that aren't what they sent
+        std::string commands;   // who sent commands, in tick order
+        static u8 value(u32 tick, u32 player) { return static_cast<u8>(1 + (tick * 5 + player * 31) % 250); }
+        void step() {
+            s.update(nowSeconds());
+            if (s.state() != net::SessionState::Running) return;
+            std::vector<u8> bytes;
+            if (s.takeJoinSnapshot(bytes) && bytes.size() == sizeof(sum)) {
+                std::memcpy(&sum, bytes.data(), sizeof(sum));
+                next = s.joinTick();
+            }
+            for (u32 i = 0, n = s.catchingUp() ? 8 : 1; i < n; ++i) {
+                if (s.snapshotWanted()) {
+                    bytes.resize(sizeof(sum));
+                    std::memcpy(bytes.data(), &sum, sizeof(sum));
+                    s.provideSnapshot(next, bytes);
+                }
+                if (!s.canExecute(next)) return;
+                const u32 t = next++;
+                const net::TickInputs& in = s.inputs(t);
+                for (u32 p = 0; p < s.playerCount(); ++p) {
+                    const u8 b = in.players[p].bytes[0];
+                    sum = sum * 31 + b + 1;
+                    wrong += t > 160 && b != 0 && b != value(t, p); // earlier: the delay grew, those ticks repeat the last input
+                }
+                net::forEachCommand(in, [&](u8 player, const u8* data, u32 size) {
+                    if (size == 200) commands += std::to_string(player) + "/" + std::to_string(data[0]) + " ";
+                });
+                s.tickExecuted(t, sum);
+                net::PlayerInput mine[session::kMaxLocalPlayers];
+                for (u32 k = 0; k < s.localPlayerCount(); ++k) mine[k].bytes[0] = value(t + s.inputDelay(), s.localPlayerAt(k));
+                s.submitLocalInputs(t + s.inputDelay(), mine, s.localPlayerCount());
+            }
+        }
+    };
+    auto runUntil = [](std::initializer_list<Node*> nodes, auto done) {
+        const f64 deadline = nowSeconds() + 10.0;
+        while (nowSeconds() < deadline && !done()) {
+            for (Node* n : nodes) n->step();
+            sleepSeconds(0.001);
+        }
+        return done();
+    };
+    auto loopback = [](u16 port) {
+        net::Address address;
+        net::startup();
+        TEST_CHECK(net::resolveAddress("127.0.0.1", port, address));
+        net::cleanup();
+        return address;
+    };
+    auto places = [](const net::LockstepSession& s) {
+        std::string out;
+        for (const net::LobbyMember& m : s.lobbyMembers()) out += std::to_string(m.player) + m.name + (m.guest ? "<" + std::to_string(m.owner) : std::string()) + (m.host ? "* " : " ");
+        return out;
+    };
+    constexpr u16 kPort = 27961;
+    Node a, b, c;
+    a.s.setLocalName("A"), b.s.setLocalName("B"), c.s.setLocalName("C");
+    TEST_CHECK(a.s.setLocalPlayers(2) && b.s.setLocalPlayers(3)); // before the session
+    TEST_CHECK(a.s.host(kPort, 7, 3, true) && b.s.join(loopback(kPort)));
+    TEST_CHECK(runUntil({&a, &b}, [&] { return places(b.s) == "0A* 1A (2)<0 2B 3B (2)<2 4B (3)<2 "; }));
+    TEST_CHECK(a.s.lobbyPlayerCount() == 5 && b.s.localPlayerMask() == 0b11100u && a.s.localPlayerMask() == 3u);
+    { // no room for all of them: the whole PC waits outside
+        Node full;
+        TEST_CHECK(full.s.setLocalPlayers(3) && full.s.join(loopback(kPort)));
+        TEST_CHECK(runUntil({&a, &b, &full}, [&] { return full.s.state() == net::SessionState::Ended; }));
+        TEST_CHECK(full.s.rejectInfo().reason == net::RejectReason::Full);
+    }
+    TEST_CHECK(c.s.join(loopback(kPort)));
+    TEST_CHECK(runUntil({&a, &b, &c}, [&] { return c.s.lobbyMembers().size() == 6 && b.s.lobbyPlayerCount() == 6; }));
+    TEST_CHECK(!b.s.setLocalPlayers(5) && b.s.setLocalPlayers(2)); // one stops playing: the place is free again
+    TEST_CHECK(runUntil({&a, &b, &c}, [&] { return a.s.lobbyPlayerCount() == 5 && c.s.lobbyMembers().size() == 5; }));
+    TEST_CHECK(c.s.setLocalPlayers(3));
+    TEST_CHECK(runUntil({&a, &b, &c}, [&] { return places(b.s) == "0A* 1A (2)<0 2B 3B (2)<2 4C (2)<5 5C 6C (3)<5 "; }));
+    TEST_CHECK(!a.s.setLocalPlayers(3)); // the room is full
+    const u8 special[] = {42};
+    TEST_CHECK(b.s.setLocalLoadoutAt(1, special, 1));
+    TEST_CHECK(a.s.movePlayer(3, 0)); // places move one by one, also between PCs
+    TEST_CHECK(runUntil({&a, &b, &c}, [&] { return places(c.s) == "0B (2)<2 1A (2)<3 2B 3A* 4C (2)<5 5C 6C (3)<5 " && b.s.localPlayerAt(1) == 0; }));
+    TEST_CHECK(runUntil({&a, &b, &c}, [&] { return a.s.lobbyMembers()[0].loadout.size() == 1; }));
+
+    a.s.startMatch(3, 0);
+    TEST_CHECK(runUntil({&a, &b, &c}, [&] { return a.next >= 40 && b.next >= 40 && c.next >= 40; }));
+    TEST_CHECK(c.s.playerCount() == 7 && c.s.localPlayer() == 5 && c.s.localPlayerAt(1) == 4 && c.s.localPlayerAt(2) == 6);
+    TEST_CHECK(c.s.loadout(0).size() == 1 && c.s.loadout(0)[0] == 42 && c.s.loadout(2).empty());
+    for (Node* n : {&a, &b, &c}) { // big commands from first players and guests; the delay grows to far more than one packet of inputs
+        u8 bytes[200] = {};
+        for (u32 k = 0; k < 6; ++k) {
+            bytes[0] = static_cast<u8>(k);
+            TEST_CHECK(n->s.submitCommandAt(k % n->s.localPlayerCount(), bytes, 200));
+        }
+    }
+    TEST_CHECK(a.s.requestInputDelay(30));
+    TEST_CHECK(runUntil({&a, &b, &c}, [&] { return a.next >= 160 && b.next >= 160 && c.next >= 160; }));
+    TEST_CHECK(a.commands.size() == 18 * 4 && b.commands == a.commands && c.commands == a.commands);
+    TEST_CHECK(a.commands.find("4/1 ") != std::string::npos && a.commands.find("4/4 ") > a.commands.find("4/1 ") && a.commands.find("6/2 ") != std::string::npos);
+    TEST_CHECK(a.s.requestInputDelay(3) && !a.s.desynced());
+
+    // One PC disconnects and comes back: all its players leave, and get their places again
+    b.s.reset();
+    TEST_CHECK(runUntil({&a, &c}, [&] { return c.s.connectedMask() == 0b1111010u; }));
+    TEST_CHECK(b.s.localPlayerCount() == 2 && b.s.join(loopback(kPort)));
+    TEST_CHECK(runUntil({&a, &b, &c}, [&] { return b.next > 160 && !b.s.catchingUp() && c.s.connectedMask() == 0b1111111u; }));
+    TEST_CHECK(b.s.localPlayer() == 2 && b.s.localPlayerAt(1) == 0);
+    const u32 back = a.next;
+    TEST_CHECK(runUntil({&a, &b, &c}, [&] { return b.next >= back + 60 && c.next >= back + 60; }));
+    TEST_CHECK(a.s.inputs(back + 40).players[0].bytes[0] == Node::value(back + 40, 0) && a.s.inputs(back + 40).players[2].bytes[0] != 0);
+
+    // The host leaves: the next PC takes over with its own players, the old host's players are disconnected
+    const f64 list = nowSeconds() + 1.3; // the succession list names the players who came back
+    runUntil({&a, &b, &c}, [&] { return nowSeconds() >= list; });
+    a.s.shutdown();
+    TEST_CHECK(runUntil({&b, &c}, [&] { return (b.s.isHost() || c.s.isHost()) && c.s.connectedMask() == 0b1110101u && b.s.connectedMask() == 0b1110101u; }));
+    const u32 from = c.next;
+    TEST_CHECK(runUntil({&b, &c}, [&] { return b.next >= from + 60 && c.next >= from + 60; }));
+    Node& host = b.s.isHost() ? b : c;
+    Node& client = b.s.isHost() ? c : b;
+    for (u32 p : {0u, 2u, 4u, 5u, 6u}) TEST_CHECK(client.s.inputs(from + 40).players[p].bytes[0] == Node::value(from + 40, p));
+    TEST_CHECK(!host.s.desynced() && !client.s.desynced() && a.wrong + b.wrong + c.wrong == 0);
+    host.s.returnToLobby();
+    TEST_CHECK(runUntil({&b, &c}, [&] { return client.s.state() == net::SessionState::Lobby; }));
+
+    // Passing the room on and removing someone: by any of that PC's players
+    TEST_CHECK(host.s.passHost(client.s.localPlayer()));
+    TEST_CHECK(runUntil({&b, &c}, [&] { return client.s.isHost() && client.s.lobbyMembers().size() == 5 && host.s.lobbyMembers().size() == 5; }));
+    client.next = host.next = 0;
+    client.sum = host.sum = 0;
+    client.s.startMatch(4, 0);
+    TEST_CHECK(runUntil({&b, &c}, [&] { return host.next >= 30 && client.next >= 30; }));
+    TEST_CHECK(client.s.playerCount() == 5 && !client.s.desynced() && (client.s.localPlayerMask() ^ host.s.localPlayerMask()) == 0b11111u);
+    TEST_CHECK(!client.s.kickPlayer(client.s.localPlayerAt(1)) && client.s.kickPlayer(host.s.localPlayerAt(1)));
+    TEST_CHECK(runUntil({&b, &c}, [&] { return host.s.state() == net::SessionState::Ended && client.s.connectedMask() == client.s.localPlayerMask(); }));
+    TEST_CHECK(host.s.rejectInfo().reason == net::RejectReason::Kicked);
 }
 
 // Connection rejection reasons: version if the simulation version differs (with the host's game version), differing components if game data differs

@@ -5,21 +5,85 @@ namespace mealkit::net {
 
 u8 LockstepSession::Impl::freePlayerId() const {
     for (u8 id = 0; id < kMaxPlayers; ++id) {
-        bool used = id == localPlayer;
-        for (const Peer& p : peers) used = used || p.playerId == id;
+        bool used = (seatMask() & (1u << id)) != 0;
         for (const Departed& d : departed) used = used || d.playerId == id;
         if (!used) return id;
     }
     return 0;
 }
 
-u8 LockstepSession::Impl::lobbyPlayerId(u64 token) {
-    auto used = [&](u8 id) {
-        return id == localPlayer || std::any_of(peers.begin(), peers.end(), [&](const Peer& p) { return p.playerId == id; });
-    };
+u32 LockstepSession::Impl::localSeats() const {
+    u32 count = 1;
+    for (const Guest& g : guests) count += g.player < kMaxPlayers;
+    return count;
+}
+
+u32 LockstepSession::Impl::localMask() const {
+    u32 mask = 1u << localPlayer;
+    for (const Guest& g : guests)
+        if (g.player < kMaxPlayers) mask |= 1u << g.player;
+    return mask;
+}
+
+u32 LockstepSession::Impl::seatMask() const {
+    u32 mask = localMask();
+    for (const Peer& p : peers) mask |= p.mask();
+    return mask;
+}
+
+u32 LockstepSession::Impl::seatCount() const {
+    u32 count = dedicated ? 0u : localSeats();
+    for (const Peer& p : peers) count += 1u + static_cast<u32>(p.guests.size());
+    return count;
+}
+
+bool LockstepSession::Impl::seatGuests(Peer& p, const std::vector<Guest>& wanted) {
+    bool changed = false;
+    if (p.guests.size() > wanted.size()) {
+        p.guests.resize(wanted.size());
+        changed = true;
+    }
+    for (size_t i = 0; i < wanted.size(); ++i) {
+        if (i >= p.guests.size()) {
+            if (seatCount() >= maxPlayers) break;
+            Guest g;
+            g.player = lobbyPlayerId(p.token, static_cast<u8>(i + 1));
+            p.guests.push_back(std::move(g));
+            changed = true;
+        }
+        p.guests[i].name = wanted[i].name;
+        p.guests[i].loadout = wanted[i].loadout;
+    }
+    return changed;
+}
+
+void LockstepSession::Impl::seatOwnGuests() {
+    if (dedicated) guests.clear();
+    for (Guest& g : guests) {
+        if (g.player < kMaxPlayers) continue;
+        if (seatCount() >= maxPlayers) break;
+        g.player = lobbyPlayerId(0);
+    }
+}
+
+void LockstepSession::Impl::writeGuestSeats(Writer& w, const Peer& p) const {
+    w.put(static_cast<u8>(p.guests.size()));
+    for (const Guest& g : p.guests) w.put(g.player);
+}
+
+void LockstepSession::Impl::readGuestSeats(Reader& r) {
+    const u32 count = r.remaining() > 0 ? r.get<u8>() : 0u;
+    for (u32 i = 0; i < std::max(count, static_cast<u32>(guests.size())); ++i) {
+        const u8 player = i < count ? r.get<u8>() : session::kNoPlayer;
+        if (i < guests.size()) guests[i].player = r.ok && player < kMaxPlayers ? player : session::kNoPlayer;
+    }
+}
+
+u8 LockstepSession::Impl::lobbyPlayerId(u64 token, u8 guest) {
+    auto used = [&](u8 id) { return (seatMask() & (1u << id)) != 0; };
     for (size_t i = 0; i < departed.size(); ++i) {
         const u8 id = departed[i].playerId;
-        if (token == 0 || departed[i].token != token || used(id)) continue;
+        if (token == 0 || departed[i].token != token || departed[i].guest != guest || used(id)) continue;
         departed.erase(departed.begin() + static_cast<std::ptrdiff_t>(i));
         return id;
     }
@@ -50,7 +114,19 @@ void LockstepSession::Impl::rebuildMembers() {
         self.host = true;
         self.input = localInput;
         self.loadout = localLoadout;
+        self.owner = localPlayer;
         members.push_back(std::move(self));
+        for (size_t i = 0; i < guests.size(); ++i) {
+            if (guests[i].player >= kMaxPlayers) continue;
+            LobbyMember entry;
+            entry.player = guests[i].player;
+            entry.name = displayName(session::guestName(guests[i].name, localName, static_cast<u32>(i + 1)), entry.player);
+            entry.ready = entry.guest = true;
+            entry.input = InputKind::Gamepad;
+            entry.loadout = guestLoadout(guests[i]);
+            entry.owner = localPlayer;
+            members.push_back(std::move(entry));
+        }
     }
     for (const Peer& p : peers) {
         LobbyMember entry;
@@ -60,7 +136,21 @@ void LockstepSession::Impl::rebuildMembers() {
         entry.input = p.input;
         entry.pingMs = static_cast<u32>(p.rttMs + 0.5f);
         entry.loadout = p.loadout;
+        entry.owner = p.playerId;
+        const u32 ping = entry.pingMs;
         members.push_back(std::move(entry));
+        for (const Guest& g : p.guests) {
+            LobbyMember guest;
+            guest.player = g.player;
+            guest.name = displayName(g.name, g.player);
+            guest.ready = p.ready;
+            guest.input = InputKind::Gamepad;
+            guest.pingMs = ping;
+            guest.loadout = g.loadout;
+            guest.guest = true;
+            guest.owner = p.playerId;
+            members.push_back(std::move(guest));
+        }
     }
     std::sort(members.begin(), members.end(), [](const LobbyMember& a, const LobbyMember& b) { return a.player < b.player; });
 }
@@ -71,6 +161,7 @@ void LockstepSession::Impl::sendAccept(const Peer& p) {
     w.put(p.playerId);
     w.put(static_cast<u8>(maxPlayers));
     w.put(static_cast<u8>(state == SessionState::Running ? 1 : 0)); // mid-match: don't go to the lobby, wait for the snapshot
+    writeGuestSeats(w, p);
     send(p.address, w);
 }
 
@@ -101,19 +192,22 @@ void LockstepSession::Impl::sendLobby(const Peer& p, Packet type) {
     const u32 countAt = w.size;
     w.put(static_cast<u8>(0));
     u8 written = 0;
+    std::vector<u8> owners; // of the guests written
     for (u32 k = 0; k < members.size(); ++k) {
         const LobbyMember& entry = members[(memberCursor + k) % members.size()];
         const u32 need = 6 + static_cast<u32>(entry.name.size()) + static_cast<u32>(entry.loadout.size()) + 1;
-        if (w.size + need > kMaxPacket) break;
+        if (w.size + need + owners.size() + (entry.guest ? 1 : 0) > kMaxPacket) break;
         w.put(entry.player);
         w.put(static_cast<u16>(std::min<u32>(entry.pingMs, 0xFFFF)));
-        w.put(static_cast<u8>((entry.ready ? kMemberReady : 0) | (entry.host ? kMemberHost : 0) | (seated ? kMemberSeated : 0) | inputBits(entry.input)));
+        w.put(static_cast<u8>((entry.ready ? kMemberReady : 0) | (entry.host ? kMemberHost : 0) | (seated ? kMemberSeated : 0) | (entry.guest ? kMemberGuest : 0) | inputBits(entry.input)));
         w.text(entry.name);
         w.put(static_cast<u8>(entry.loadout.size()));
         w.bytes(entry.loadout.data(), static_cast<u32>(entry.loadout.size()));
+        if (entry.guest) owners.push_back(entry.owner);
         ++written;
     }
     w.data[countAt] = written;
+    w.bytes(owners.data(), static_cast<u32>(owners.size()));
     send(p.address, w);
 }
 
@@ -138,6 +232,7 @@ void LockstepSession::Impl::sendStart(const Peer& p) {
         w.put(static_cast<u32>(p.snapshot->size()));
         w.put(p.snapshotConnected);
     }
+    writeGuestSeats(w, p);
     send(p.address, w);
 }
 
@@ -220,7 +315,7 @@ void LockstepSession::Impl::hostChat() {
     }
 }
 
-Peer* LockstepSession::Impl::acceptLate(const Address& from, u64 token, const std::string& name, const std::vector<u8>& loadout) {
+Peer* LockstepSession::Impl::acceptLate(const Address& from, u64 token, const std::string& name, const std::vector<u8>& loadout, const std::vector<Guest>& wanted) {
     // The same person from a new address (network changed, or quit without announcing and restarted): treated as the old connection disconnecting.
     // Same token, or same name with a quiet old connection
     for (size_t i = 0; i < peers.size(); ++i)
@@ -231,15 +326,17 @@ Peer* LockstepSession::Impl::acceptLate(const Address& from, u64 token, const st
         }
     size_t found = departed.size();
     for (size_t i = 0; i < departed.size() && found == departed.size(); ++i)
-        if (token != 0 && departed[i].token == token) found = i;
+        if (token != 0 && departed[i].token == token && departed[i].guest == 0) found = i;
     for (size_t i = 0; i < departed.size() && found == departed.size(); ++i)
-        if (!name.empty() && departed[i].name == name) found = i;
+        if (!name.empty() && departed[i].name == name && departed[i].guest == 0) found = i;
     u8 id = 0;
+    u64 seatToken = token; // what their guests' places are kept under
     if (found < departed.size()) {
         id = departed[found].playerId;
+        seatToken = departed[found].token;
         departed.erase(departed.begin() + static_cast<std::ptrdiff_t>(found));
     } else {
-        if (hostSlots() + peers.size() + departed.size() >= maxPlayers) {
+        if (seatCount() + departed.size() + wanted.size() >= maxPlayers) {
             sendReject(from, Reject::Full);
             return nullptr;
         }
@@ -256,9 +353,25 @@ Peer* LockstepSession::Impl::acceptLate(const Address& from, u64 token, const st
     p.loadout = loadout;
     p.late = true;
     peers.push_back(std::move(p));
-    std::sort(peers.begin(), peers.end(), [](const Peer& a, const Peer& b) { return a.playerId < b.playerId; });
     width = std::max(width, id + 1u);
     queuePresence(id, true, loadout);
+    for (size_t i = 0; i < wanted.size(); ++i) { // the others on their PC: the places they had, else empty ones
+        const auto kept = std::find_if(departed.begin(), departed.end(),
+                                       [&](const Departed& d) { return seatToken != 0 && d.token == seatToken && d.guest == i + 1; });
+        Guest g = wanted[i];
+        if (kept != departed.end()) {
+            g.player = kept->playerId;
+            departed.erase(kept);
+        } else if (seatCount() + departed.size() < maxPlayers) {
+            g.player = freePlayerId();
+        } else {
+            break;
+        }
+        width = std::max(width, g.player + 1u);
+        queuePresence(g.player, true, g.loadout);
+        peers.back().guests.push_back(std::move(g));
+    }
+    sortPeers();
     snapshotWanted = true;
     MEALKIT_INFO("Player %u %s the match from %s (tick %u)", id, rejoin ? "rejoined" : "joined", from.toString().c_str(),
                  executedNext);
@@ -313,6 +426,13 @@ void LockstepSession::Impl::hostReceive(const Address& from, Reader& r, Packet t
         const bool peerCrossplay = r.get<u8>() != 0;
         if (!r.ok) return;
         const u64 install = r.remaining() >= sizeof(u64) ? r.get<u64>() : 0; // an older game sends none: it still hears why it can't join
+        std::vector<Guest> wanted(r.remaining() > 0 ? std::min<u32>(r.get<u8>(), session::kMaxLocalPlayers - 1) : 0u); // the others on that PC
+        for (Guest& g : wanted) {
+            g.name = r.text(kMaxNameBytes);
+            g.loadout.resize(std::min<u32>(r.get<u8>(), kMaxLoadoutBytes));
+            r.bytes(g.loadout.data(), static_cast<u32>(g.loadout.size()));
+        }
+        if (!r.ok) return;
         if (!peer && isKicked(from, token, install)) {
             sendReject(from, Reject::Kicked);
             return;
@@ -337,12 +457,12 @@ void LockstepSession::Impl::hostReceive(const Address& from, Reader& r, Packet t
             sendReject(from, Reject::Crossplay);
             return;
         }
-        if (!peer && sameInputOnly && inputOf(flags) != localInput) { // new joiners only: switching devices in the room doesn't kick
+        if (!peer && sameInputOnly && (inputOf(flags) != localInput || (!wanted.empty() && localInput != InputKind::Gamepad))) { // new joiners only: switching devices in the room doesn't kick
             sendReject(from, Reject::Input);
             return;
         }
         if (!peer && state == SessionState::Running) {
-            peer = acceptLate(from, token, name, loadout);
+            peer = acceptLate(from, token, name, loadout, wanted);
             if (!peer) return;
             peer->input = inputOf(flags);
         }
@@ -351,7 +471,7 @@ void LockstepSession::Impl::hostReceive(const Address& from, Reader& r, Packet t
                 sendReject(from, Reject::InProgress);
                 return;
             }
-            if (hostSlots() + peers.size() >= maxPlayers) {
+            if (seatCount() + wanted.size() >= maxPlayers) {
                 sendReject(from, Reject::Full);
                 return;
             }
@@ -362,9 +482,10 @@ void LockstepSession::Impl::hostReceive(const Address& from, Reader& r, Packet t
             p.relayNext = relayEnd; // chat from before joining isn't sent
             p.token = token;
             peers.push_back(p);
-            std::sort(peers.begin(), peers.end(), [](const Peer& a, const Peer& b) { return a.playerId < b.playerId; });
+            seatGuests(peers.back(), wanted);
+            sortPeers();
             peer = findPeer(from);
-            MEALKIT_INFO("Player joined from %s (%zu/%u)", from.toString().c_str(), peers.size() + hostSlots(), maxPlayers);
+            MEALKIT_INFO("Player joined from %s (%u/%u)", from.toString().c_str(), seatCount(), maxPlayers);
         }
         peer->install = install;
         rttSample(*peer, hostEcho);
@@ -373,6 +494,7 @@ void LockstepSession::Impl::hostReceive(const Address& from, Reader& r, Packet t
             peer->name = std::move(name);
             peer->ready = (flags & kMemberReady) != 0;
             peer->input = inputOf(flags);
+            seatGuests(*peer, wanted);
         }
         sendAccept(*peer);
         break;
@@ -393,47 +515,60 @@ void LockstepSession::Impl::hostReceive(const Address& from, Reader& r, Packet t
         if (!peer->heard) peer->bundleNext = std::min(bundleNext, finalNext); // first time after host migration: send from the end this peer has
         peer->heard = true;
         peer->clientFinal = bundleNext;
+        // Everything is read before any of it counts: the guests' inputs and the commands' senders come last in the packet
+        PlayerInput received[kMaxTicksPerPacket][session::kMaxLocalPlayers] = {};
+        if (count > kMaxTicksPerPacket) return;
+        for (u32 i = 0; i < count; ++i) r.bytes(received[i][0].bytes, kInputBytes);
+        const u32 commandFirst = r.get<u32>();
+        const u8 commandCount = r.get<u8>();
+        std::vector<Command> commands;
+        for (u32 i = 0; r.ok && i < commandCount; ++i) {
+            Command c;
+            c.size = r.get<u8>();
+            if (c.size == 0 || c.size > kMaxCommandBytes) return;
+            r.bytes(c.data, c.size);
+            commands.push_back(c);
+        }
+        const u32 guestCount = r.remaining() > 0 ? r.get<u8>() : 0u;
+        if (!r.ok || guestCount != peer->guests.size()) return; // a tick is only taken with the input of everyone on that PC
+        for (u32 i = 0; i < count; ++i)
+            for (u32 g = 0; g < guestCount; ++g) r.bytes(received[i][g + 1].bytes, kInputBytes);
+        for (Command& c : commands) {
+            const u32 sender = guestCount > 0 ? r.get<u8>() : 0u;
+            c.player = sender == 0 || sender > guestCount ? peer->playerId : peer->guests[sender - 1].player;
+        }
+        if (!r.ok) return;
+        const u32 mask = peer->mask();
+        auto seat = [&](u32 index) { return index == 0 ? peer->playerId : peer->guests[index - 1].player; };
+
         if (requiredFrom[peer->playerId] == kNoTick && count > 0) { // late join/reconnect: wait from the first input sent after catching up
-            requiredFrom[peer->playerId] = std::max(first, finalNext);
-            peer->inputNext = requiredFrom[peer->playerId];
+            peer->inputNext = std::max(first, finalNext);
+            for (u32 g = 0; g <= guestCount; ++g) requiredFrom[seat(g)] = peer->inputNext;
             MEALKIT_INFO("Player %u is caught up: inputs from tick %u", peer->playerId, peer->inputNext);
             lastSuccession = -1.0; // can take over from now: send the list right away
         }
 
         peer->bundleNext = std::max(peer->bundleNext, std::min(bundleNext, finalNext));
         peer->echoTime = echo;
-        const u32 bit = 1u << peer->playerId;
         for (u32 i = 0; i < count; ++i) {
-            PlayerInput input;
-            r.bytes(input.bytes, kInputBytes);
-            if (!r.ok) break;
             const u32 t = first + i;
             if (t < peer->inputNext || !inWindow(t)) continue;
             Slot& s = claim(t);
-            if (!(s.mask & bit)) {
-                s.inputs.players[peer->playerId] = input;
-                s.mask |= bit;
-            }
+            if ((s.mask & mask) == mask) continue;
+            for (u32 g = 0; g <= guestCount; ++g) s.inputs.players[seat(g)] = received[i][g];
+            s.mask |= mask;
         }
         for (;;) {
             const Slot& s = slot(peer->inputNext);
-            if (s.tick != peer->inputNext || !(s.mask & bit)) break;
+            if (s.tick != peer->inputNext || (s.mask & mask) != mask) break;
             ++peer->inputNext;
         }
-        const u32 commandFirst = r.get<u32>();
-        const u8 commandCount = r.get<u8>();
-        if (r.ok && peer->commandNext == kUnknownSeq) peer->commandNext = commandFirst; // first time after host migration
-        for (u32 i = 0; r.ok && i < commandCount; ++i) {
-            Command c;
-            c.size = r.get<u8>();
-            if (c.size == 0 || c.size > kMaxCommandBytes) break;
-            r.bytes(c.data, c.size);
-            if (!r.ok) break;
+        if (peer->commandNext == kUnknownSeq) peer->commandNext = commandFirst; // first time after host migration
+        for (u32 i = 0; i < commands.size(); ++i) {
             const u32 seq = commandFirst + i;
             if (seq < peer->commandNext) continue; // already received (re-sent)
             if (seq > peer->commandNext || pendingCommands.size() >= kMaxPendingCommands) break;
-            c.player = peer->playerId;
-            pendingCommands.push_back(c);
+            pendingCommands.push_back(commands[i]);
             ++peer->commandNext;
         }
         if (hashTick != kNoTick) {
@@ -520,10 +655,10 @@ void LockstepSession::Impl::sendSuccession() {
     const u32 countAt = w.size;
     w.put(static_cast<u8>(0));
     u8 count = 0;
-    auto entry = [&](u8 player, bool isConnected, u64 token, const std::string& name, const Address& a) {
+    auto entry = [&](u8 player, bool isConnected, u64 token, const std::string& name, const Address& a, u32 guest) {
         if (w.size + 1 + 1 + 8 + 1 + name.size() + 4 + 2 + 8 > kMaxPacket) return;
         w.put(player);
-        w.put(static_cast<u8>(isConnected ? 1 : 0));
+        w.put(static_cast<u8>((isConnected ? 1u : 0u) | (guest << 1)));
         w.put(token);
         w.text(name);
         w.put(a.ip);
@@ -531,10 +666,18 @@ void LockstepSession::Impl::sendSuccession() {
         w.put(a.userId);
         ++count;
     };
-    entry(localPlayer, true, localToken, localName, Address{});
+    entry(localPlayer, true, localToken, localName, Address{}, 0);
     if (!dedicated) { // nobody takes over a dedicated server: a list of only the host leaves clients with no successor (the match ends)
-        for (const Peer& p : peers) entry(p.playerId, !joining(p), p.token, p.name, p.address);
-        for (const Departed& d : departed) entry(d.playerId, false, d.token, d.name, Address{});
+        for (const Peer& p : peers) entry(p.playerId, !joining(p), p.token, p.name, p.address, 0);
+        for (const Departed& d : departed)
+            if (d.guest == 0) entry(d.playerId, false, d.token, d.name, Address{}, 0);
+        // Guests after all first players
+        for (u32 i = 0; i < guests.size(); ++i)
+            if (guests[i].player < kMaxPlayers) entry(guests[i].player, true, localToken, guests[i].name, Address{}, i + 1);
+        for (const Peer& p : peers)
+            for (u32 i = 0; i < p.guests.size(); ++i) entry(p.guests[i].player, !joining(p), p.token, p.guests[i].name, p.address, i + 1);
+        for (const Departed& d : departed)
+            if (d.guest != 0) entry(d.playerId, false, d.token, d.name, Address{}, d.guest);
     }
     w.data[countAt] = count;
     for (const Peer& p : peers) send(p.address, w);
@@ -568,9 +711,10 @@ void LockstepSession::Impl::hostUpdate() {
     if (holding()) lastFinalize = now; // while waiting, it isn't reported as a stall
     else if (finalize()) sendPending = true;
     adjustDelay();
-    playerPing[localPlayer] = 0;
+    for (u32 i = 0; i < localSeats(); ++i) playerPing[localSeat(i)] = 0;
     for (const Peer& p : peers)
-        if (p.playerId < kMaxPlayers) playerPing[p.playerId] = static_cast<u32>(p.rttMs + 0.5f);
+        for (u32 player = 0; player < kMaxPlayers; ++player)
+            if (p.mask() & (1u << player)) playerPing[player] = static_cast<u32>(p.rttMs + 0.5f);
     waitMask = 0;
     if (now - lastFinalize > kStallReport) { // confirmation stalled: players whose input for this tick hasn't arrived
         const Slot& s = slot(finalNext);

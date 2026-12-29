@@ -5,7 +5,7 @@ namespace mealkit::net {
 
 const Successor* LockstepSession::Impl::nextHost() const {
     for (const Successor& e : successors)
-        if (e.connected && e.player != hostPlayer) return &e;
+        if (e.connected && e.guest == 0 && e.player != hostPlayer) return &e;
     return nullptr;
 }
 
@@ -20,8 +20,11 @@ void LockstepSession::Impl::migrate(const char* why) {
         return;
     }
     if (state == SessionState::Lobby) takeSeat();
+    u64 oldToken = 0;
+    for (const Successor& e : successors)
+        if (e.player == hostPlayer) oldToken = e.token;
     for (Successor& e : successors)
-        if (e.player == hostPlayer) e.connected = false; // old host: a disconnected player (gets that slot if rejoining with the same token)
+        if (e.player == hostPlayer || e.token == oldToken) e.connected = false; // old host: a disconnected player, with everyone on that PC (gets that slot if rejoining with the same token)
     const Successor next = *nextHost();
     ++migrations;
     MEALKIT_WARN("Host player %u %s - player %u takes over the session (tick %u)", hostPlayer, why, next.player, finalNext);
@@ -49,7 +52,10 @@ void LockstepSession::Impl::migrate(const char* why) {
 void LockstepSession::Impl::takeSeat() {
     if (state != SessionState::Lobby) return;
     for (const Successor& e : successors)
-        if (e.token == localToken) localPlayer = e.player;
+        if (e.token == localToken) {
+            if (e.guest == 0) localPlayer = e.player;
+            else if (e.guest <= guests.size()) guests[e.guest - 1].player = e.player;
+        }
 }
 
 void LockstepSession::Impl::followPass() {
@@ -78,21 +84,25 @@ void LockstepSession::Impl::passTo(size_t index) {
     w.put(static_cast<u8>(0));
     u8 count = 0;
     successors.clear();
-    auto entry = [&](u8 player, u64 token, const std::string& name, const Address& a) {
+    auto entry = [&](u8 player, u64 token, const std::string& name, const Address& a, u8 guest) {
         w.put(player);
-        w.put(static_cast<u8>(1));
+        w.put(static_cast<u8>(1u | (static_cast<u32>(guest) << 1)));
         w.put(token);
         w.text(name);
         w.put(a.ip);
         w.put(a.port);
         w.put(a.userId);
         ++count;
-        successors.push_back({player, true, token, name, a});
+        successors.push_back({player, true, token, name, a, guest});
     };
-    entry(peers[index].playerId, peers[index].token, peers[index].name, peers[index].address);
-    entry(localPlayer, localToken, localName, Address{}); // they know my address
+    entry(peers[index].playerId, peers[index].token, peers[index].name, peers[index].address, 0);
+    entry(localPlayer, localToken, localName, Address{}, 0); // they know my address
     for (size_t i = 0; i < peers.size(); ++i)
-        if (i != index) entry(peers[i].playerId, peers[i].token, peers[i].name, peers[i].address);
+        if (i != index) entry(peers[i].playerId, peers[i].token, peers[i].name, peers[i].address, 0);
+    for (u32 i = 0; i < guests.size(); ++i) // guests after all first players
+        if (guests[i].player < kMaxPlayers) entry(guests[i].player, localToken, guests[i].name, Address{}, static_cast<u8>(i + 1));
+    for (const Peer& p : peers)
+        for (u32 i = 0; i < p.guests.size(); ++i) entry(p.guests[i].player, p.token, p.guests[i].name, p.address, static_cast<u8>(i + 1));
     w.data[countAt] = count;
     passPacket.assign(w.data, w.data + w.size);
     passTargets.clear();
@@ -135,9 +145,20 @@ void LockstepSession::Impl::becomeHost(u8 oldHost) {
     std::vector<Peer> next;
     departed.clear();
     for (const Successor& e : successors) {
-        if (e.player == localPlayer) continue;
+        if (e.player == localPlayer || e.token == localToken) continue; // me and the others on this PC
         if (!e.connected) {
-            departed.push_back({e.player, e.token, e.name});
+            departed.push_back({e.player, e.token, e.name, e.guest});
+            continue;
+        }
+        if (e.guest != 0) { // listed after the first players
+            const auto owner = std::find_if(next.begin(), next.end(), [&](const Peer& p) { return p.token == e.token; });
+            if (owner == next.end()) continue;
+            Guest g;
+            g.player = e.player;
+            g.name = e.name;
+            for (const LobbyMember& member : members)
+                if (member.player == e.player) g.loadout = member.loadout;
+            owner->guests.push_back(std::move(g));
             continue;
         }
         Peer p;
@@ -165,16 +186,17 @@ void LockstepSession::Impl::becomeHost(u8 oldHost) {
     if (state == SessionState::Running) {
         // Inputs to wait for from now on: connected players on the list and me. Others (old host, people who joined after the list) get empty input (same slot on rejoin)
         for (u32 player = 0; player < kMaxPlayers; ++player) requiredFrom[player] = kNoTick;
-        requiredFrom[localPlayer] = finalNext;
-        for (const Peer& p : peers) requiredFrom[p.playerId] = finalNext;
+        const u32 playing = seatMask();
+        for (u32 player = 0; player < kMaxPlayers; ++player)
+            if (playing & (1u << player)) requiredFrom[player] = finalNext;
         width = playerCount;
         for (u32 player = 0; player < kMaxPlayers; ++player)
             if (requiredFrom[player] != kNoTick) width = std::max(width, player + 1);
         // My submitted inputs not yet confirmed
         for (u32 t = finalNext; t < localSubmittedNext; ++t) {
             Slot& pending = claim(t);
-            pending.inputs.players[localPlayer] = localInputs[t % kTickWindow];
-            pending.mask |= 1u << localPlayer;
+            for (u32 seat = 0; seat < localSeats(); ++seat) pending.inputs.players[localSeat(seat)] = localInputs[t % kTickWindow][seat];
+            pending.mask |= localMask();
         }
         for (u32 player = 0; player < kMaxPlayers; ++player)
             if (requiredFrom[player] == kNoTick && (connected & (1u << player)))
