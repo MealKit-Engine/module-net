@@ -44,6 +44,9 @@ inline constexpr u32 kSnapshotChunk = 1100;      // data per snapshot packet (wi
 inline constexpr u32 kSnapshotWindow = 32 * kSnapshotChunk; // amount sent ahead without acknowledgement
 inline constexpr f64 kSnapshotResend = 0.25;     // if acknowledgement doesn't advance for this long, resend from the acknowledged point
 inline constexpr u32 kCaughtUpTicks = 2;
+// The largest join snapshot taken from a host: sizes in packets are not to be trusted with an allocation
+inline constexpr u32 kMaxSnapshotBytes = 256u << 20;
+inline constexpr u32 kMaxDelayTicks = 30;
 inline constexpr f64 kStaleConnection = 1.0;     // host: a connection silent this long is replaced by a reconnect with the same name         // client: caught up when within this of the confirmed end
 inline constexpr u32 kMaxTicksPerPacket = 32;
 inline constexpr u32 kNoTick = 0xFFFFFFFFu;
@@ -180,7 +183,7 @@ struct Reader {
         return v;
     }
     void bytes(void* out, u32 n) {
-        if (pos + n > size) {
+        if (n > remaining()) {
             ok = false;
             std::memset(out, 0, n);
             return;
@@ -300,6 +303,13 @@ struct Command {
     u8 size = 0;
     u8 data[kMaxCommandBytes];
 };
+
+inline bool isEngineCommand(const Command& c) {
+    if (c.size < 5) return false;
+    u32 type = 0;
+    std::memcpy(&type, c.data, 4);
+    return type == kDelayCommandType || type == kPresenceCommandType;
+}
 
 struct OutChat { // client: my chat not yet acknowledged by the host
     u32 seq = 0;
@@ -475,7 +485,7 @@ struct LockstepSession::Impl {
 
     // Oldest tick still needed. If the ring buffer gets kTickWindow or more ahead of it, it would overwrite, so don't accept.
     u32 windowLow() const;
-    bool inWindow(u32 tick) const { return tick + 1 < windowLow() + kTickWindow; }
+    bool inWindow(u32 tick) const { return static_cast<u64>(tick) + 1 < static_cast<u64>(windowLow()) + kTickWindow; } // a tick near 2^32 must not wrap
 
     void beginRunning();
 

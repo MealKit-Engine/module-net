@@ -140,7 +140,7 @@ void LockstepSession::Impl::clientReceive(const Address& from, Reader& r, Packet
         const u8 id = r.get<u8>();
         const u8 maxP = r.get<u8>();
         const u8 inMatch = r.get<u8>();
-        if (!r.ok) return;
+        if (!r.ok || id >= kMaxPlayers || maxP == 0 || maxP > kMaxPlayers) return;
         if (state == SessionState::Connecting && inMatch) { // mid-match: stays connecting until the snapshot is received
             if (!late) MEALKIT_INFO("Connected to %s - the match is running, waiting for its snapshot", from.toString().c_str());
             late = true;
@@ -161,7 +161,7 @@ void LockstepSession::Impl::clientReceive(const Address& from, Reader& r, Packet
         break;
     }
     case Packet::ConnectReject: {
-        rejectInfo.reason = static_cast<Reject>(r.get<u8>());
+        rejectInfo.reason = static_cast<Reject>(std::min<u8>(r.get<u8>(), static_cast<u8>(Reject::Kicked)));
         rejectInfo.contentMask = r.get<u32>();
         rejectInfo.hostVersion = r.text(64);
         rejectInfo.hostGroup = r.text(32);
@@ -200,7 +200,7 @@ void LockstepSession::Impl::clientReceive(const Address& from, Reader& r, Packet
         const u32 hostMatch = r.get<u32>();
         const u32 hostTime = r.get<u32>();
         const u8 entries = r.get<u8>();
-        if (!r.ok) return;
+        if (!r.ok || count > kMaxPlayers || maxP == 0 || maxP > kMaxPlayers) return;
         h.hostEcho = hostTime;
         if (type == Packet::Roster) { // roster during the match: only this match's
             if (state != SessionState::Running || hostMatch != matchIndex) return;
@@ -227,6 +227,7 @@ void LockstepSession::Impl::clientReceive(const Address& from, Reader& r, Packet
             entry.loadout.resize(std::min<u32>(size, kMaxLoadoutBytes));
             r.bytes(entry.loadout.data(), static_cast<u32>(entry.loadout.size()));
             if (!r.ok) break;
+            if (entry.player >= kMaxPlayers) return; // damaged: games index by the player
             entry.ready = (flags & kMemberReady) != 0;
             entry.host = (flags & kMemberHost) != 0;
             entry.guest = (flags & kMemberGuest) != 0;
@@ -247,7 +248,7 @@ void LockstepSession::Impl::clientReceive(const Address& from, Reader& r, Packet
         for (const u8 player : guestPlayers) {
             const u8 owner = r.get<u8>();
             for (LobbyMember& member : members)
-                if (r.ok && member.player == player) member.owner = owner;
+                if (r.ok && owner < kMaxPlayers && member.player == player) member.owner = owner;
         }
         for (const u8 player : entryPlayers) {
             if (!r.ok || r.remaining() < sizeof(u64)) break;
@@ -281,7 +282,7 @@ void LockstepSession::Impl::clientReceive(const Address& from, Reader& r, Packet
         const u32 index = r.get<u32>();
         if (!r.ok || state == SessionState::Running || state == SessionState::Ended) return;
         if (index <= matchIndex && matchIndex != 0) return; // late start packet from a previous match
-        if (count == 0 || count > kMaxPlayers || id >= kMaxPlayers || delay == 0) return;
+        if (count == 0 || count > kMaxPlayers || id >= kMaxPlayers || delay == 0 || delay > kMaxDelayTicks) return;
         std::vector<u8> startLoadouts[kMaxPlayers];
         for (u32 i = 0; i < count; ++i) {
             const u8 size = r.get<u8>();
@@ -297,6 +298,7 @@ void LockstepSession::Impl::clientReceive(const Address& from, Reader& r, Packet
             const u32 compressed = r.get<u32>();
             const u32 connectedAt = r.get<u32>();
             if (!r.ok || state != SessionState::Connecting || joinCompressed != 0 || compressed == 0) return;
+            if (raw == 0 || raw > kMaxSnapshotBytes || compressed > raw + raw / 255 + 64) return; // more than LZ4 ever makes of it
             localPlayer = id;
             playerCount = count;
             inputDelay = delay;
@@ -409,7 +411,7 @@ void LockstepSession::Impl::clientReceive(const Address& from, Reader& r, Packet
             if (index < relayExpected) continue;
             if (index > relayExpected) break; // something is missing: wait until it comes again
             ++relayExpected;
-            addChat(player, name, text);
+            if (player < kMaxPlayers) addChat(player, name, text);
         }
         relayAckDirty = true;
         break;
@@ -455,7 +457,7 @@ void LockstepSession::Impl::clientReceive(const Address& from, Reader& r, Packet
             e.address.ip = r.get<u32>();
             e.address.port = r.get<u16>();
             e.address.userId = r.get<u64>();
-            if (r.ok) list.push_back(std::move(e));
+            if (r.ok && e.player < kMaxPlayers && e.guest < session::kMaxLocalPlayers) list.push_back(std::move(e));
         }
         if (!r.ok || list.empty()) return;
         if (type == Packet::HostPass) {

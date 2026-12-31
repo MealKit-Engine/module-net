@@ -520,6 +520,8 @@ void LockstepSession::Impl::hostReceive(const Address& from, Reader& r, Packet t
         const u32 first = r.get<u32>();
         const u8 count = r.get<u8>();
         if (!r.ok) return;
+        // A client is never far past the confirmed end (the tick window): anything else is damaged, and would end the wait for it
+        if (static_cast<u64>(first) > static_cast<u64>(finalNext) + kTickWindow) return;
         rttSample(*peer, hostEcho);
         if (!peer->heard) peer->bundleNext = std::min(bundleNext, finalNext); // first time after host migration: send from the end this peer has
         peer->heard = true;
@@ -577,7 +579,8 @@ void LockstepSession::Impl::hostReceive(const Address& from, Reader& r, Packet t
             const u32 seq = commandFirst + i;
             if (seq < peer->commandNext) continue; // already received (re-sent)
             if (seq > peer->commandNext || pendingCommands.size() >= kMaxPendingCommands) break;
-            pendingCommands.push_back(commands[i]);
+            // The engine's own commands (input delay, who is connected) are only the host's: from a client they are dropped
+            if (!isEngineCommand(commands[i])) pendingCommands.push_back(commands[i]);
             ++peer->commandNext;
         }
         if (hashTick != kNoTick) {
@@ -612,7 +615,8 @@ void LockstepSession::Impl::hostReceive(const Address& from, Reader& r, Packet t
         break;
     }
     case Packet::TickFill: { // host migration: ticks the old host confirmed but I didn't receive
-        if (!peer || state != SessionState::Running || r.get<u8>() != matchByte()) return;
+        // Only while a new host waits for them: a client decides nobody else's inputs
+        if (!peer || state != SessionState::Running || migrateHold == 0.0 || now >= migrateHold || r.get<u8>() != matchByte()) return;
         const u32 first = r.get<u32>();
         const u8 count = r.get<u8>();
         for (u32 i = 0; r.ok && i < count; ++i) {
