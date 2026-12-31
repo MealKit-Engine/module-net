@@ -323,12 +323,13 @@ void LockstepSession::Impl::hostChat() {
     }
 }
 
-Peer* LockstepSession::Impl::acceptLate(const Address& from, u64 token, const std::string& name, const std::vector<u8>& loadout, const std::vector<Guest>& wanted) {
+Peer* LockstepSession::Impl::acceptLate(const Address& from, u64 token, u64 install, const std::string& name, const std::vector<u8>& loadout, const std::vector<Guest>& wanted) {
     // The same person from a new address (network changed, or quit without announcing and restarted): treated as the old connection disconnecting.
-    // Same token, or same name with a quiet old connection
+    // Same token, or same name with a quiet old connection. A name is no secret, so it only counts from the same install
+    const auto sameInstall = [&](u64 known) { return known == 0 || known == install; };
     for (size_t i = 0; i < peers.size(); ++i)
         if ((token != 0 && peers[i].token == token) ||
-            (!name.empty() && peers[i].name == name && now - peers[i].lastRecv > kStaleConnection)) {
+            (!name.empty() && peers[i].name == name && sameInstall(peers[i].install) && now - peers[i].lastRecv > kStaleConnection)) {
             dropPeer(i, "reconnected");
             break;
         }
@@ -336,7 +337,7 @@ Peer* LockstepSession::Impl::acceptLate(const Address& from, u64 token, const st
     for (size_t i = 0; i < departed.size() && found == departed.size(); ++i)
         if (token != 0 && departed[i].token == token && departed[i].guest == 0) found = i;
     for (size_t i = 0; i < departed.size() && found == departed.size(); ++i)
-        if (!name.empty() && departed[i].name == name && departed[i].guest == 0) found = i;
+        if (!name.empty() && departed[i].name == name && departed[i].guest == 0 && sameInstall(departed[i].install)) found = i;
     u8 id = 0;
     u64 seatToken = token; // what their guests' places are kept under
     if (found < departed.size()) {
@@ -429,7 +430,7 @@ void LockstepSession::Impl::hostReceive(const Address& from, Reader& r, Packet t
         const u8 flags = r.get<u8>();
         std::string name = r.text(kMaxNameBytes);
         const u32 hostEcho = r.get<u32>();
-        const u64 token = r.get<u64>();
+        const u64 token = seatKey(r.get<u64>());
         const std::string platform = r.text(16);
         const bool peerCrossplay = r.get<u8>() != 0;
         if (!r.ok) return;
@@ -470,7 +471,7 @@ void LockstepSession::Impl::hostReceive(const Address& from, Reader& r, Packet t
             return;
         }
         if (!peer && state == SessionState::Running) {
-            peer = acceptLate(from, token, name, loadout, wanted);
+            peer = acceptLate(from, token, install, name, loadout, wanted);
             if (!peer) return;
             peer->input = inputOf(flags);
         }
@@ -610,6 +611,11 @@ void LockstepSession::Impl::hostReceive(const Address& from, Reader& r, Packet t
             if (seq > peer->chatNext) break;
             ++peer->chatNext;
             peer->chatAckDirty = true;
+            // As many as an honest client can have waiting, then one per kChatInterval: the rest are taken and dropped
+            peer->chatCredit = std::min<f64>(kMaxOutChat, peer->chatCredit + (now - peer->chatCreditAt) / kChatInterval);
+            peer->chatCreditAt = now;
+            if (peer->chatCredit < 1.0) continue;
+            peer->chatCredit -= 1.0;
             if (!text.empty()) relayChat(peer->playerId, displayName(peer->name, peer->playerId), text);
         }
         break;
@@ -679,14 +685,15 @@ void LockstepSession::Impl::sendSuccession() {
         w.put(a.userId);
         ++count;
     };
-    entry(localPlayer, true, localToken, localName, Address{}, 0);
+    const u64 mine = seatKey(localToken);
+    entry(localPlayer, true, mine, localName, Address{}, 0);
     if (!dedicated) { // nobody takes over a dedicated server: a list of only the host leaves clients with no successor (the match ends)
         for (const Peer& p : peers) entry(p.playerId, !joining(p), p.token, p.name, p.address, 0);
         for (const Departed& d : departed)
             if (d.guest == 0) entry(d.playerId, false, d.token, d.name, Address{}, 0);
         // Guests after all first players
         for (u32 i = 0; i < guests.size(); ++i)
-            if (guests[i].player < kMaxPlayers) entry(guests[i].player, true, localToken, guests[i].name, Address{}, i + 1);
+            if (guests[i].player < kMaxPlayers) entry(guests[i].player, true, mine, guests[i].name, Address{}, i + 1);
         for (const Peer& p : peers)
             for (u32 i = 0; i < p.guests.size(); ++i) entry(p.guests[i].player, !joining(p), p.token, p.guests[i].name, p.address, i + 1);
         for (const Departed& d : departed)

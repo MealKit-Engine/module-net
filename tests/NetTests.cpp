@@ -36,6 +36,7 @@
 #include "mealkit/platform/Input.h"
 #include "mealkit/platform/Pack.h"
 #include "mealkit/platform/Paths.h"
+#include "mealkit/platform/System.h"
 #include "mealkit/sim/Commands.h"
 #include "mealkit/sim/Movement.h"
 #include "mealkit/sim/NavGrid.h"
@@ -1376,8 +1377,8 @@ bool damagedRoom(u64 seed, u32 damage) {
 // MEALKIT_NET_FUZZ=<rooms> runs more of them (with the Sanitize build for a long run)
 TEST_CASE(net, damaged_packets) {
     TEST_CHECK(damagedRoom(1, 0));
-    const char* more = std::getenv("MEALKIT_NET_FUZZ");
-    const u32 rooms = more ? static_cast<u32>(std::strtoul(more, nullptr, 10)) : 12u;
+    const std::string more = environmentVariable("MEALKIT_NET_FUZZ");
+    const u32 rooms = more.empty() ? 12u : static_cast<u32>(std::strtoul(more.c_str(), nullptr, 10));
     for (u32 i = 0; i < rooms; ++i) TEST_CHECK(damagedRoom(1000 + i, i % 5 == 0 ? 2 : 10 + (i % 4) * 60));
 }
 
@@ -1412,4 +1413,54 @@ TEST_CASE(net, client_engine_commands) {
         }
     }
     TEST_CHECK(next[0] > 100 && next[1] > 100 && sessions[0].inputDelay() == 2 && sessions[1].inputDelay() == 2);
+}
+
+// A place kept for someone who left goes to the same install, not to whoever uses the name; a flood of chat is cut on the host
+TEST_CASE(net, seat_by_install) {
+    Wire wire;
+    wire.inbox.resize(4);
+    net::LockstepSession sessions[4]; // host, player, someone else with the player's name, the player again after a restart
+    u32 next[4] = {};
+    const u64 installs[4] = {10, 11, 12, 11};
+    for (u32 i = 0; i < 4; ++i) {
+        sessions[i].setInstallId(installs[i]);
+        sessions[i].setLocalName(i == 0 ? "Host" : "Same");
+    }
+    TEST_CHECK(sessions[0].hostWith(std::make_unique<WireTransport>(wire, 0), 4, 2));
+    net::Address host;
+    host.userId = 1;
+    f64 now = 100.0;
+    for (u32 step = 0; step < 500; ++step) {
+        now += 1.0 / 30.0;
+        if (step == 0) TEST_CHECK(sessions[1].joinWith(std::make_unique<WireTransport>(wire, 1), host));
+        if (step == 40) sessions[0].startMatch(1, 0);
+        if (step == 100) sessions[1].shutdown();
+        if (step == 150) TEST_CHECK(sessions[2].joinWith(std::make_unique<WireTransport>(wire, 2), host));
+        if (step == 300) TEST_CHECK(sessions[3].joinWith(std::make_unique<WireTransport>(wire, 3), host));
+        for (u32 i = 0; i < 4; ++i) {
+            net::LockstepSession& s = sessions[i];
+            s.update(now);
+            if (s.snapshotWanted()) s.provideSnapshot(next[i], std::vector<u8>(100, 1));
+            std::vector<u8> snapshot;
+            if (s.takeJoinSnapshot(snapshot)) next[i] = s.joinTick();
+            for (u32 n = 0; n < 8 && s.canExecute(next[i]); ++n) {
+                const u32 t = next[i]++;
+                s.tickExecuted(t, 0);
+                s.submitLocalInput(t + s.inputDelay(), {});
+            }
+        }
+    }
+    TEST_CHECK(sessions[2].state() == net::SessionState::Running && sessions[2].localPlayer() == 2);
+    TEST_CHECK(sessions[3].state() == net::SessionState::Running && sessions[3].localPlayer() == 1);
+
+    // 200 lines at once in packets a real client never sends: no more than it could have had waiting get through
+    const size_t before = sessions[0].chatLog().size();
+    std::vector<u8> packet = {0x41, 0x53, 0x54, 0x52, 9, 0, 0, 0, 0, 0, 0, 0, 0, 200};
+    const u32 magic = 0x52545341u;
+    std::memcpy(packet.data(), &magic, 4);
+    packet[4] = 9; // Packet::Chat
+    for (u32 i = 0; i < 200; ++i) packet.push_back(1), packet.push_back('x');
+    wire.deliver(3, 0, packet.data(), static_cast<u32>(packet.size()));
+    sessions[0].update(now);
+    TEST_CHECK(sessions[0].chatLog().size() == before + 16);
 }

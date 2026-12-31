@@ -144,6 +144,10 @@ inline u64 personOf(u64 userId, u64 install) {
     return person ? person : 1;
 }
 
+// What the room knows a player by. Everyone gets everyone's in the succession list (a new host has to recognize who comes back), so it is
+// a one-way hash of the token, which a client shows only to the host: nobody can come back as someone else with what is in the list. 0 stays 0
+u64 seatKey(u64 token);
+
 struct Writer {
     u8 data[kMaxPacket];
     u32 size = 0;
@@ -253,7 +257,9 @@ struct Peer {
     f64 voiceMuteSent = -10.0;  // host: when the mute notice last went out
     u32 relayNext = 0;          // host: next number of relayed chat this client acknowledged
     bool chatAckDirty = false;  // host: needs to acknowledge received chat
-    u64 token = 0;              // host: this client's session token (finds the same slot on reconnect)
+    f64 chatCredit = kMaxOutChat; // host: lines this client may still send; a well-behaved one never uses them up
+    f64 chatCreditAt = 0.0;
+    u64 token = 0;              // host: seatKey of this client's session token (finds the same slot on reconnect)
     u64 install = 0;            // host: this client's install id (kickPlayer)
     u64 person = 0;             // host: LobbyMember::person
     // Host, late join: receiving the snapshot (late && !started) or catching up on confirmed ticks (catchUp)
@@ -288,6 +294,7 @@ struct Departed {
     u64 token = 0;
     std::string name;
     u8 guest = 0; // as in Successor
+    u64 install = 0; // their install id: with one, the name alone doesn't get the slot (0: unknown, e.g. after host migration)
 };
 
 // Host: someone the host removed (kickPlayer). The install id and the token keep that game out, the address answers what it still sends
@@ -576,8 +583,8 @@ struct LockstepSession::Impl {
 
     void hostChat();
 
-    // Mid-match join: disconnected players (same token, otherwise same name) get their slot, otherwise an empty slot. Ask the game for a snapshot and send from the next update
-    Peer* acceptLate(const Address& from, u64 token, const std::string& name, const std::vector<u8>& loadout, const std::vector<Guest>& wanted);
+    // Mid-match join: disconnected players (same token, otherwise same name and install id) get their slot, otherwise an empty slot. Ask the game for a snapshot and send from the next update
+    Peer* acceptLate(const Address& from, u64 token, u64 install, const std::string& name, const std::vector<u8>& loadout, const std::vector<Guest>& wanted);
 
     // Host → late joiner: unacknowledged snapshot chunks up to the window size. If acknowledgement stalls, resend from the acknowledged point
     void sendSnapshot(Peer& p);
