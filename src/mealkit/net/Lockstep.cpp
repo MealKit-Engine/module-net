@@ -1,5 +1,7 @@
 #include "LockstepImpl.h"
 
+#include "monocypher.h"
+
 // Tick window, input delay and confirmation (LockstepSession::Impl), and the public LockstepSession API.
 // The rest of Impl: LockstepHost.cpp, LockstepClient.cpp, LockstepMigration.cpp, LockstepVoice.cpp.
 
@@ -215,7 +217,7 @@ void LockstepSession::Impl::dropPeer(size_t index, const char* why) {
     for (u32 i = 0; i <= p.guests.size(); ++i) { // everyone on that PC
         const u8 player = i == 0 ? p.playerId : p.guests[i - 1].player;
         requiredFrom[player] = kNoTick;
-        departed.push_back({player, p.token, i == 0 ? p.name : p.guests[i - 1].name, static_cast<u8>(i)});
+        departed.push_back({player, p.token, i == 0 ? p.name : p.guests[i - 1].name, static_cast<u8>(i), p.install});
         queuePresence(player, false, {});
     }
     peers.erase(peers.begin() + static_cast<std::ptrdiff_t>(index));
@@ -271,6 +273,17 @@ void LockstepSession::Impl::addChat(u8 player, const std::string& name, const st
     if (chatLog.size() > kChatLogSize) chatLog.erase(chatLog.begin());
 }
 
+
+u64 detail::seatKey(u64 token) {
+    if (token == 0) return 0;
+    static const char kLabel[] = "mealkit-net-seat-v1";
+    u8 in[sizeof(kLabel) - 1 + sizeof(u64)];
+    std::memcpy(in, kLabel, sizeof(kLabel) - 1);
+    std::memcpy(in + sizeof(kLabel) - 1, &token, sizeof(u64));
+    u64 key = 0;
+    crypto_blake2b(reinterpret_cast<u8*>(&key), sizeof(key), in, sizeof(in));
+    return key ? key : 1;
+}
 
 namespace {
 u64 newToken() {

@@ -56,8 +56,9 @@ void LockstepSession::Impl::migrate(const char* why) {
 
 void LockstepSession::Impl::takeSeat() {
     if (state != SessionState::Lobby) return;
+    const u64 mine = seatKey(localToken);
     for (const Successor& e : successors)
-        if (e.token == localToken) {
+        if (e.token == mine) {
             if (e.guest == 0) localPlayer = e.player;
             else if (e.guest <= guests.size()) guests[e.guest - 1].player = e.player;
         }
@@ -72,7 +73,7 @@ void LockstepSession::Impl::followPass() {
     hostPlayer = next.player;
     relayStarted = false;
     seated = true;
-    if (next.token == localToken) {
+    if (next.token == seatKey(localToken)) {
         becomeHost(oldHost);
         return;
     }
@@ -101,11 +102,12 @@ void LockstepSession::Impl::passTo(size_t index) {
         successors.push_back({player, true, token, name, a, guest});
     };
     entry(peers[index].playerId, peers[index].token, peers[index].name, peers[index].address, 0);
-    entry(localPlayer, localToken, localName, Address{}, 0); // they know my address
+    const u64 mine = seatKey(localToken);
+    entry(localPlayer, mine, localName, Address{}, 0); // they know my address
     for (size_t i = 0; i < peers.size(); ++i)
         if (i != index) entry(peers[i].playerId, peers[i].token, peers[i].name, peers[i].address, 0);
     for (u32 i = 0; i < guests.size(); ++i) // guests after all first players
-        if (guests[i].player < kMaxPlayers) entry(guests[i].player, localToken, guests[i].name, Address{}, static_cast<u8>(i + 1));
+        if (guests[i].player < kMaxPlayers) entry(guests[i].player, mine, guests[i].name, Address{}, static_cast<u8>(i + 1));
     for (const Peer& p : peers)
         for (u32 i = 0; i < p.guests.size(); ++i) entry(p.guests[i].player, p.token, p.guests[i].name, p.address, static_cast<u8>(i + 1));
     w.data[countAt] = count;
@@ -147,10 +149,11 @@ void LockstepSession::Impl::becomeHost(u8 oldHost) {
     passPacket.clear();
     kicked.clear();
     if (state == SessionState::Lobby) seated = true; // the room keeps its order: a host who came in second stays second
+    const u64 mine = seatKey(localToken);
     std::vector<Peer> next;
     departed.clear();
     for (const Successor& e : successors) {
-        if (e.player == localPlayer || e.token == localToken) continue; // me and the others on this PC
+        if (e.player == localPlayer || e.token == mine) continue; // me and the others on this PC
         if (!e.connected) {
             departed.push_back({e.player, e.token, e.name, e.guest});
             continue;
