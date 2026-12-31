@@ -567,6 +567,52 @@ TEST_CASE(net, net_encryption) {
         }
         TEST_CHECK(got == 0);
     }
+    { // Hellos forged from a's address (an open room: anyone can make one) don't replace the connection; a real restart of a does
+        net::UdpTransport *ra, *rb;
+        std::unique_ptr<net::Transport> a, b;
+        makePair("", "", true, true, 27941, 27942, &ra, &rb, a, b);
+        const std::vector<std::vector<u8>> one(1, std::vector<u8>(64, 0x5A));
+        TEST_CHECK(pump(*a, *b, addrB, one, 0.4) == 1);
+        for (u32 i = 0; i < 100; ++i) { // a handshake begun by a throwaway transport, sent on from a's socket
+            net::UdpTransport catcher;
+            auto uc = std::make_unique<net::UdpTransport>();
+            net::Address toCatcher;
+            TEST_CHECK(catcher.open(27943, true) && uc->open(0, true) && net::resolveAddress("127.0.0.1", 27943, toCatcher));
+            auto forger = net::withEncryption(std::move(uc), "");
+            forger->send(toCatcher, one[0].data(), static_cast<u32>(one[0].size()));
+            u8 hello[1500];
+            net::Address source;
+            i32 size = -1;
+            for (const f64 until = nowSeconds() + 1.0; size < 0 && nowSeconds() < until;) size = catcher.receive(source, hello, sizeof(hello));
+            TEST_CHECK(size > 0 && hello[0] == 0xE1);
+            if (size > 0) ra->send(addrB, hello, static_cast<u32>(size));
+            b->receive(source, hello, sizeof(hello));
+        }
+        TEST_CHECK(pump(*b, *a, addrA, one, 0.3) == 1);
+        TEST_CHECK(pump(*a, *b, addrB, one, 0.3) == 1);
+        a.reset();
+        auto again = std::make_unique<net::UdpTransport>();
+        TEST_CHECK(again->open(27941, true));
+        a = net::withEncryption(std::move(again), "");
+        TEST_CHECK(pump(*a, *b, addrB, one, 0.6) == 1);
+        TEST_CHECK(pump(*b, *a, addrA, one, 0.3) == 1);
+    }
+    for (u32 round = 0; round < 20; ++round) { // both begin at once: one connection comes out of it, and nothing that waited is lost
+        net::UdpTransport *ra, *rb;
+        std::unique_ptr<net::Transport> a, b;
+        makePair("", "", true, true, 27941, 27942, &ra, &rb, a, b);
+        const std::vector<u8> p(64, 0x5A);
+        u32 gotA = 0, gotB = 0;
+        a->send(addrB, p.data(), 64);
+        b->send(addrA, p.data(), 64);
+        u8 buffer[1500];
+        net::Address source;
+        for (const f64 until = nowSeconds() + 1.0; (gotA < 1 || gotB < 1) && nowSeconds() < until; sleepSeconds(0.001)) {
+            while (a->receive(source, buffer, sizeof(buffer)) >= 0) ++gotA;
+            while (b->receive(source, buffer, sizeof(buffer)) >= 0) ++gotB;
+        }
+        TEST_CHECK(gotA == 1 && gotB == 1);
+    }
     { // lockstep sessions: both with encryption (same secret) connect and see each other; with different secrets they never do
         net::LockstepSession host, client;
         host.setRoomSecret("abc");

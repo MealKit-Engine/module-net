@@ -19,8 +19,10 @@ constexpr u8 kReply = 0xE2; // responder → initiator: [tag][its public key 32]
 constexpr u8 kData = 0xE3;  // [tag][sequence u32][cipher text][MAC 16]
 constexpr u32 kHelloSize = 1 + 32 + 16;
 constexpr u32 kReplySize = 1 + 32 + 32 + 16;
+                            // Without cipher text it is the initiator's proof that it has the keys; it is not passed on
 constexpr u32 kMaxPlain = 2048;
 constexpr size_t kMaxSessions = 64;
+constexpr size_t kMaxUnproven = 4; // for each address
 constexpr size_t kMaxPending = 32;
 constexpr f64 kHelloInterval = 0.25;
 constexpr f64 kHandshakeGiveUp = 10.0;
@@ -55,6 +57,8 @@ struct Session {
     Address peer;
     bool initiator = false;
     bool established = false;
+    bool proven = false; // the other side has shown that it has the keys. Anyone can send a Hello from a forged address, so a session a Hello began
+                         // carries nothing of ours and replaces nothing until then
     u8 secretKey[32] = {};
     u8 publicKey[32] = {};     // ours
     u8 peerPublic[32] = {};
@@ -85,7 +89,8 @@ public:
         const f64 now = nowSeconds();
         Session* s = find(to);
         if (!s) {
-            s = &add(to, now);
+            s = add(to, now, true);
+            if (!s) return false;
             beginInitiator(*s);
             sendHello(*s, now);
         }
@@ -114,11 +119,9 @@ public:
                 if (size == kReplySize) onReply(source, packet + 1, packet + 33, packet + 65, now);
                 break;
             case kData: {
-                Session* s = find(source);
-                if (!s || size < 1 + 4 + 16) break;
-                const i32 plain = openData(*s, packet, size, buffer, capacity);
-                if (plain >= 0) {
-                    s->lastRx = now;
+                if (size < 1 + 4 + 16) break;
+                const i32 plain = onData(source, packet, size, buffer, capacity, now);
+                if (plain > 0) {
                     from = source;
                     return plain;
                 }
@@ -137,34 +140,62 @@ private:
         crypto_wipe(s.recvKey, sizeof(s.recvKey));
     }
 
+    // The session our packets go through: a proven one or the handshake we began (there is never more than one of these)
     Session* find(const Address& a) {
         for (Session& s : m_sessions)
-            if (s.peer == a) return &s;
+            if (s.peer == a && (s.proven || s.initiator)) return &s;
         return nullptr;
     }
 
-    Session& add(const Address& a, f64 now) {
-        if (m_sessions.size() >= kMaxSessions) { // drop the one heard from longest ago
-            auto oldest = std::min_element(m_sessions.begin(), m_sessions.end(), [](const Session& x, const Session& y) {
-                return std::max(x.lastRx, x.created) < std::max(y.lastRx, y.created);
-            });
-            wipe(*oldest);
-            m_sessions.erase(oldest);
+    void erase(size_t i) {
+        wipe(m_sessions[i]);
+        m_sessions.erase(m_sessions.begin() + static_cast<std::ptrdiff_t>(i));
+    }
+
+    // Drops the session that began first among those a Hello began and nobody proved
+    bool dropUnproven(const Address* only) {
+        size_t oldest = m_sessions.size();
+        for (size_t i = 0; i < m_sessions.size(); ++i) {
+            const Session& s = m_sessions[i];
+            if (s.proven || s.initiator || (only && !(s.peer == *only))) continue;
+            if (oldest == m_sessions.size() || s.created < m_sessions[oldest].created) oldest = i;
+        }
+        if (oldest == m_sessions.size()) return false;
+        erase(oldest);
+        return true;
+    }
+
+    // Null when all places are taken by sessions in use and this one isn't ours
+    Session* add(const Address& a, f64 now, bool ours) {
+        if (m_sessions.size() >= kMaxSessions && !dropUnproven(nullptr)) {
+            if (!ours) return nullptr;
+            size_t oldest = 0; // the one heard from longest ago
+            for (size_t i = 1; i < m_sessions.size(); ++i)
+                if (m_sessions[i].lastRx < m_sessions[oldest].lastRx) oldest = i;
+            erase(oldest);
         }
         m_sessions.emplace_back();
         Session& s = m_sessions.back();
         s.peer = a;
         s.created = s.lastRx = now;
-        return s;
+        return &s;
     }
 
     void remove(const Address& a) {
-        for (size_t i = 0; i < m_sessions.size(); ++i)
-            if (m_sessions[i].peer == a) {
-                wipe(m_sessions[i]);
-                m_sessions.erase(m_sessions.begin() + static_cast<std::ptrdiff_t>(i));
-                return;
-            }
+        for (size_t i = m_sessions.size(); i-- > 0;)
+            if (m_sessions[i].peer == a) erase(i);
+    }
+
+    // The session at index i is the one with this address from now on; what waited in another one goes out through it
+    Session& keepOnly(size_t i) {
+        Session kept = std::move(m_sessions[i]);
+        for (Session& s : m_sessions)
+            if (s.peer == kept.peer && !s.pending.empty()) kept.pending = std::move(s.pending);
+        remove(kept.peer);
+        kept.proven = true;
+        m_sessions.push_back(std::move(kept));
+        wipe(kept);
+        return m_sessions.back();
     }
 
     static void beginInitiator(Session& s) {
@@ -219,27 +250,40 @@ private:
         u8 expect[16];
         handshakeTag(expect, m_roomKey, kHello, peerPublic, nullptr);
         if (crypto_verify16(expect, tag) != 0) return; // wrong room secret
-        Session* s = find(from);
-        if (s && !s->initiator && std::memcmp(s->peerPublic, peerPublic, 32) == 0) { // retransmitted Hello: answer again
-            sendReply(*s);
-            return;
+        size_t unproven = 0;
+        for (const Session& s : m_sessions) {
+            if (!(s.peer == from) || s.initiator) continue;
+            if (std::memcmp(s.peerPublic, peerPublic, 32) == 0) { // retransmitted Hello: answer again
+                sendReply(s);
+                return;
+            }
+            if (!s.proven) ++unproven;
         }
-        std::deque<std::vector<u8>> waiting;
-        if (s && s->initiator && !s->established) {
-            // Both sides started at once: the lower public key stays initiator, the other one answers
-            if (std::memcmp(s->publicKey, peerPublic, 32) < 0) return;
-            waiting = std::move(s->pending);
+        // Both sides started at once: the lower public key stays initiator, the other one answers
+        const Session* current = find(from);
+        if (current && current->initiator && !current->established && std::memcmp(current->publicKey, peerPublic, 32) < 0) return;
+        // The session in use (or our own handshake) goes on beside the new one until a packet proves the new one (onData)
+        if (unproven >= kMaxUnproven) dropUnproven(&from);
+        Session* r = add(from, now, false);
+        if (!r) return;
+        std::memcpy(r->peerPublic, peerPublic, 32);
+        randomBytes(r->secretKey, 32);
+        crypto_x25519_public_key(r->publicKey, r->secretKey);
+        deriveKeys(*r, peerPublic, r->publicKey);
+        sendReply(*r);
+    }
+
+    // Size of the plain packet, 0 for one that is only a proof, -1 when no session with this address opens it
+    i32 onData(const Address& from, const u8* packet, u32 size, void* buffer, u32 capacity, f64 now) {
+        for (size_t i = 0; i < m_sessions.size(); ++i) {
+            if (!(m_sessions[i].peer == from)) continue;
+            const i32 plain = openData(m_sessions[i], packet, size, buffer, capacity);
+            if (plain < 0) continue;
+            m_sessions[i].lastRx = now;
+            if (!m_sessions[i].proven) flushPending(keepOnly(i));
+            return plain;
         }
-        if (s) remove(from);
-        Session& r = add(from, now);
-        r.initiator = false;
-        r.pending = std::move(waiting);
-        std::memcpy(r.peerPublic, peerPublic, 32);
-        randomBytes(r.secretKey, 32);
-        crypto_x25519_public_key(r.publicKey, r.secretKey);
-        deriveKeys(r, peerPublic, r.publicKey);
-        sendReply(r);
-        flushPending(r);
+        return -1;
     }
 
     void onReply(const Address& from, const u8* responderPublic, const u8* initiatorPublic, const u8* tag, f64 now) {
@@ -251,7 +295,10 @@ private:
         std::memcpy(s->peerPublic, responderPublic, 32);
         deriveKeys(*s, s->publicKey, responderPublic);
         s->lastRx = now;
-        flushPending(*s);
+        // The reply names the key we just sent, so it comes from the other side. Older sessions go, or the two sides could each settle on another one
+        Session& kept = keepOnly(static_cast<size_t>(s - m_sessions.data()));
+        sendData(kept, nullptr, 0);
+        flushPending(kept);
     }
 
     void flushPending(Session& s) {
@@ -321,14 +368,12 @@ private:
                 if (now - s.created > kHandshakeGiveUp) { // nobody answers (or the secret differs): forget it, the next send tries again
                     MEALKIT_WARN("Encrypted handshake with %s timed out (peer without encryption, or another room secret?)",
                                  s.peer.toString().c_str());
-                    wipe(s);
-                    m_sessions.erase(m_sessions.begin() + static_cast<std::ptrdiff_t>(i));
+                    erase(i);
                     continue;
                 }
                 if (now - s.lastHello >= kHelloInterval) sendHello(s, now);
-            } else if (now - s.lastRx > kIdleExpire) {
-                wipe(s);
-                m_sessions.erase(m_sessions.begin() + static_cast<std::ptrdiff_t>(i));
+            } else if (s.proven ? now - s.lastRx > kIdleExpire : now - s.created > kHandshakeGiveUp) {
+                erase(i);
                 continue;
             }
             ++i;
