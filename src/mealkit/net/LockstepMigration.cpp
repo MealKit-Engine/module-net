@@ -25,7 +25,12 @@ void LockstepSession::Impl::migrate(const char* why) {
         if (e.player == hostPlayer) oldToken = e.token;
     for (Successor& e : successors)
         if (e.player == hostPlayer || e.token == oldToken) e.connected = false; // old host: a disconnected player, with everyone on that PC (gets that slot if rejoining with the same token)
-    const Successor next = *nextHost();
+    const Successor* successor = nextHost();
+    if (!successor) { // everyone left on the list shares the old host's token: only a damaged list does that
+        end("Connection to the host was lost");
+        return;
+    }
+    const Successor next = *successor;
     ++migrations;
     MEALKIT_WARN("Host player %u %s - player %u takes over the session (tick %u)", hostPlayer, why, next.player, finalNext);
     const u8 oldHost = hostPlayer;

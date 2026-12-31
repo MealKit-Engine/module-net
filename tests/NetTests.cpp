@@ -1215,3 +1215,201 @@ TEST_CASE(net, dedicated_server) {
 }
 
 } // namespace
+
+namespace {
+
+// Sessions in one process on made-up time, with packets that arrive damaged. Addresses are just numbers (userId).
+struct Wire {
+    struct Packet {
+        net::Address from;
+        std::vector<u8> data;
+    };
+    std::vector<std::vector<Packet>> inbox; // by receiver
+    std::vector<Packet> seen;               // for replays
+    Pcg32 rng{1};
+    u32 damage = 0; // of 1000 packets
+    bool noise = false;
+
+    u32 pick(u32 n) { return n ? rng.next() % n : 0; }
+
+    void mangle(std::vector<u8>& d) {
+        static const u32 kEdges[] = {0u, 1u, 7u, 8u, 9u, 31u, 64u, 255u, 0x7FFFFFFFu, 0xFFFFFFFEu, 0xFFFFFFFFu};
+        const u32 keep = d.size() > 5 ? 5u : 0u; // mostly leave the magic and the type, so the damage gets past them
+        for (u32 n = 1 + pick(4); n > 0 && d.size() > keep; --n) {
+            const u32 at = keep + pick(static_cast<u32>(d.size()) - keep);
+            switch (pick(7)) {
+            case 0: d[at] ^= static_cast<u8>(1u << pick(8)); break;
+            case 1: d[at] = static_cast<u8>(rng.next()); break;
+            case 2: d[at] = static_cast<u8>(kEdges[pick(static_cast<u32>(std::size(kEdges)))]); break;
+            case 3: {
+                const u32 v = kEdges[pick(static_cast<u32>(std::size(kEdges)))];
+                std::memcpy(d.data() + at, &v, std::min<size_t>(4, d.size() - at));
+                break;
+            }
+            case 4: d.resize(at); break;
+            case 5:
+                for (u32 i = pick(64); i > 0 && d.size() < 1400; --i) d.push_back(static_cast<u8>(rng.next()));
+                break;
+            default: d[4] = static_cast<u8>(pick(30)); break; // another packet type
+            }
+        }
+    }
+
+    void deliver(u32 from, u32 to, const void* data, u32 size) {
+        if (to >= inbox.size()) return;
+        Packet p;
+        p.from.userId = from + 1;
+        p.data.assign(static_cast<const u8*>(data), static_cast<const u8*>(data) + size);
+        if (damage && pick(1000) < damage) mangle(p.data);
+        if (damage && pick(1000) < damage / 4 && !seen.empty()) inbox[to].push_back(seen[pick(static_cast<u32>(seen.size()))]); // an old one again
+        if (seen.size() < 256) seen.push_back(p);
+        else seen[pick(256)] = p;
+        inbox[to].push_back(std::move(p));
+    }
+};
+
+class WireTransport final : public net::Transport {
+public:
+    WireTransport(Wire& wire, u32 self) : m_wire(wire), m_self(self) {}
+    bool send(const net::Address& to, const void* data, u32 size) override {
+        if (to.userId) m_wire.deliver(m_self, static_cast<u32>(to.userId - 1), data, size);
+        return true;
+    }
+    i32 receive(net::Address& from, void* buffer, u32 capacity) override {
+        std::vector<Wire::Packet>& box = m_wire.inbox[m_self];
+        while (!box.empty()) {
+            const Wire::Packet p = std::move(box.front());
+            box.erase(box.begin());
+            if (p.data.size() > capacity) continue;
+            from = p.from;
+            if (!p.data.empty()) std::memcpy(buffer, p.data.data(), p.data.size());
+            return static_cast<i32>(p.data.size());
+        }
+        return -1;
+    }
+
+private:
+    Wire& m_wire;
+    u32 m_self;
+};
+
+// Whatever arrived, what a game reads from a session stays in range
+bool inRange(const net::LockstepSession& s) {
+    bool ok = s.playerCount() <= net::kMaxPlayers && s.maxPlayers() <= net::kMaxPlayers && s.localPlayer() < net::kMaxPlayers &&
+              s.inputDelay() <= 30 && s.lobbyPlayerCount() <= net::kMaxPlayers;
+    for (const net::LobbyMember& m : s.lobbyMembers()) ok = ok && m.player < net::kMaxPlayers && m.owner < net::kMaxPlayers;
+    for (const net::ChatMessage& m : s.chatLog()) ok = ok && m.player < net::kMaxPlayers;
+    for (u32 i = 0; i < s.localPlayerCount(); ++i) ok = ok && (s.localPlayerAt(i) < net::kMaxPlayers || s.localPlayerAt(i) == session::kNoPlayer);
+    return ok;
+}
+
+// One room: two clients (one with a second player on its PC), a match with commands and chat, someone joining late, the host
+// leaving, and a second match. False if a session ever showed a value out of range
+bool damagedRoom(u64 seed, u32 damage) {
+    Wire wire;
+    wire.rng = Pcg32(seed);
+    wire.inbox.resize(4);
+    net::LockstepSession sessions[4];
+    u32 next[4] = {};
+    bool gone[4] = {};
+    bool ok = true;
+    f64 now = 100.0;
+    for (u32 i = 0; i < 4; ++i) sessions[i].setLocalName("P" + std::to_string(i));
+    sessions[2].setLocalPlayers(2);
+    ok = sessions[0].hostWith(std::make_unique<WireTransport>(wire, 0), 8, 2);
+    net::Address host;
+    host.userId = 1;
+    for (u32 i = 1; i < 3; ++i) ok = sessions[i].joinWith(std::make_unique<WireTransport>(wire, i), host) && ok;
+    wire.damage = damage;
+    for (u32 step = 0; step < 900 && ok; ++step) {
+        now += 1.0 / 30.0;
+        if (step == 90) sessions[0].startMatch(step, 3);
+        if (step == 700)
+            for (u32 i = 1; i < 4; ++i)
+                if (sessions[i].isHost()) sessions[i].startMatch(step, 3);
+        if (step == 250) sessions[3].joinWith(std::make_unique<WireTransport>(wire, 3), host);
+        if (step == 450) {
+            sessions[0].shutdown();
+            gone[0] = true;
+        }
+        if (step == 600) // whoever is the host now takes the room back to the lobby
+            for (u32 i = 1; i < 4; ++i)
+                if (sessions[i].isHost()) sessions[i].returnToLobby();
+        for (u32 i = 0; i < 4; ++i) {
+            if (gone[i]) {
+                wire.inbox[i].clear();
+                continue;
+            }
+            net::LockstepSession& s = sessions[i];
+            s.update(now);
+            if (s.snapshotWanted()) s.provideSnapshot(next[i], std::vector<u8>(5000, static_cast<u8>(i)));
+            std::vector<u8> snapshot;
+            if (s.takeJoinSnapshot(snapshot)) next[i] = s.joinTick();
+            if (s.state() != net::SessionState::Running) next[i] = 0;
+            for (u32 n = 0; n < 4 && s.canExecute(next[i]); ++n) {
+                const u32 t = next[i]++;
+                net::forEachCommand(s.inputs(t), [&](u8 player, const u8*, u32 size) { ok = ok && player < net::kMaxPlayers && size <= net::kMaxCommandBytes; });
+                s.tickExecuted(t, t);
+                if (t % 20 == 7) s.submitCommand("command", 7);
+                s.submitLocalInput(t + s.inputDelay(), {});
+            }
+            if (step % 40 == i) s.sendChat("hello");
+            ok = ok && inRange(s);
+        }
+        if (damage && wire.pick(1000) < damage) { // something made up from nothing
+            u8 packet[200];
+            const u32 size = 5 + wire.pick(195);
+            for (u32 i = 0; i < size; ++i) packet[i] = static_cast<u8>(wire.rng.next());
+            const u32 magic = 0x52545341u;
+            std::memcpy(packet, &magic, 4);
+            packet[4] = static_cast<u8>(1 + wire.pick(27));
+            const u32 to = wire.pick(4);
+            wire.deliver(wire.pick(4), to, packet, size);
+        }
+    }
+    return ok;
+}
+
+} // namespace
+
+// Damaged, repeated, cut and made-up packets: nothing may crash, hang or hand the game a value out of range.
+// MEALKIT_NET_FUZZ=<rooms> runs more of them (with the Sanitize build for a long run)
+TEST_CASE(net, damaged_packets) {
+    TEST_CHECK(damagedRoom(1, 0));
+    const char* more = std::getenv("MEALKIT_NET_FUZZ");
+    const u32 rooms = more ? static_cast<u32>(std::strtoul(more, nullptr, 10)) : 12u;
+    for (u32 i = 0; i < rooms; ++i) TEST_CHECK(damagedRoom(1000 + i, i % 5 == 0 ? 2 : 10 + (i % 4) * 60));
+}
+
+// The engine's own commands come from the host alone: a client that sends one changes nothing
+TEST_CASE(net, client_engine_commands) {
+    Wire wire;
+    wire.inbox.resize(2);
+    net::LockstepSession sessions[2];
+    TEST_CHECK(sessions[0].hostWith(std::make_unique<WireTransport>(wire, 0), 2, 2));
+    net::Address host;
+    host.userId = 1;
+    TEST_CHECK(sessions[1].joinWith(std::make_unique<WireTransport>(wire, 1), host));
+    u32 next[2] = {};
+    f64 now = 100.0;
+    for (u32 step = 0; step < 200; ++step) {
+        now += 1.0 / 30.0;
+        if (step == 30) sessions[0].startMatch(1, 0);
+        for (u32 i = 0; i < 2; ++i) {
+            net::LockstepSession& s = sessions[i];
+            s.update(now);
+            while (s.canExecute(next[i])) {
+                const u32 t = next[i]++;
+                s.tickExecuted(t, 0);
+                if (i == 1 && t == 10) {
+                    const u32 type = static_cast<u32>(fnv1a("mealkit.net.InputDelay"));
+                    u8 command[5] = {0, 0, 0, 0, 25};
+                    std::memcpy(command, &type, 4);
+                    TEST_CHECK(s.submitCommand(command, sizeof(command)));
+                }
+                s.submitLocalInput(t + s.inputDelay(), {});
+            }
+        }
+    }
+    TEST_CHECK(next[0] > 100 && next[1] > 100 && sessions[0].inputDelay() == 2 && sessions[1].inputDelay() == 2);
+}
