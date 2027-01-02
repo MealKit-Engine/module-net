@@ -43,6 +43,7 @@ void LockstepSession::Impl::sendConnect() {
         w.put(static_cast<u8>(loadout.size()));
         w.bytes(loadout.data(), static_cast<u32>(loadout.size()));
     }
+    w.put(rejoins);
     send(peers[0].address, w);
 }
 
@@ -122,6 +123,7 @@ void LockstepSession::Impl::clientReceive(const Address& from, Reader& r, Packet
         const Successor* next = nextHost();
         const bool fromHost = type == Packet::Bundle || type == Packet::Succession || type == Packet::TickRequest ||
                               type == Packet::Lobby || type == Packet::Roster;
+        if (fromHost && !(next && next->address == from)) sendMoved(from); // a former host that was away
         if (!fromHost || !next || next->player == localPlayer || !(next->address == from) || !canMigrate()) return;
         migrate("was replaced");
         if (host || !(from == peers[0].address)) return;
@@ -297,7 +299,11 @@ void LockstepSession::Impl::clientReceive(const Address& from, Reader& r, Packet
             const u32 raw = r.get<u32>();
             const u32 compressed = r.get<u32>();
             const u32 connectedAt = r.get<u32>();
-            if (!r.ok || state != SessionState::Connecting || joinCompressed != 0 || compressed == 0) return;
+            if (!r.ok || joinCompressed != 0 || compressed == 0) return;
+            if (state == SessionState::Lobby) { // I was away when the match started, and the host took me out of the room meanwhile
+                state = SessionState::Connecting;
+                late = true;
+            }
             if (raw == 0 || raw > kMaxSnapshotBytes || compressed > raw + raw / 255 + 64) return; // more than LZ4 ever makes of it
             localPlayer = id;
             playerCount = count;
@@ -356,6 +362,8 @@ void LockstepSession::Impl::clientReceive(const Address& from, Reader& r, Packet
         const u32 first = r.get<u32>();
         const u8 count = r.get<u8>();
         if (!r.ok) return;
+        heardFrom(h, hostTime);
+        if (echo > absentAt) absentUntil = 0.0; // the answer to something I sent after I came back
         h.hostEcho = hostTime;
         waitMask = hostWait;
         lastBundle = now;
@@ -439,6 +447,14 @@ void LockstepSession::Impl::clientReceive(const Address& from, Reader& r, Packet
         if (joinPrefix == joinCompressed) startLate();
         break;
     }
+    case Packet::Away: awayReceive(h, r); break;
+    case Packet::Dropped: {
+        const u32 echo = r.get<u32>();
+        if (!r.ok || state != SessionState::Running || (rejoins > 0 && echo <= toMs(rejoinStart))) return; // about an input from before I came in again
+        MEALKIT_WARN("The match went on without me: coming in again");
+        wantRejoin(h.address);
+        break;
+    }
     case Packet::Disconnect: end("Host closed the session"); break;
     case Packet::Handoff: migrate("left"); break;
     case Packet::HostPass:
@@ -506,23 +522,25 @@ void LockstepSession::Impl::startLate() {
 void LockstepSession::Impl::clientUpdate() {
     Peer& h = peers[0];
     if (h.lastRecv < 0.0) h.lastRecv = now;
-    if (lastUpdate >= 0.0 && now - lastUpdate > kUpdateGap) { // I was stalled (loading): that time isn't counted as host silence
-        h.lastRecv += now - lastUpdate;
-        lastBundle += now - lastUpdate;
-    }
-    lastUpdate = now;
     if (state == SessionState::Connecting) {
+        if (rejoinTo.size() > 1 && !late && now - rejoinTried > kRejoinTry) { // not the host, or gone: the next one
+            rejoinAt = (rejoinAt + 1) % static_cast<u32>(rejoinTo.size());
+            rejoinTried = now;
+            h.address = rejoinTo[rejoinAt];
+            h.lastControlSend = -1.0;
+        }
         if (now - h.lastControlSend >= kConnectInterval) {
             sendConnect();
             h.lastControlSend = now;
         }
-        if (now - h.lastRecv > kTimeout) end("Could not reach the host");
+        if (now - h.lastRecv > (rejoinTo.empty() ? kTimeout : kRejoinGiveUp)) end(rejoinTo.empty() ? "Could not reach the host" : "Connection to the host was lost");
         return;
     }
     // The host is silent: short timeout while the match flows, long in lobby/loading (the host may stall for seconds). Hand over to the next person on the succession list
     const f64 lost = state == SessionState::Running && matchFlowing ? kHostLost : kTimeout;
-    if (now - h.lastRecv > lost) {
-        migrate("timed out");
+    if (h.awayUntil > 0.0 ? now > h.awayUntil : now - h.lastRecv > lost) {
+        migrate(h.awayUntil > 0.0 ? "left the app" : "timed out");
+        if (rejoinWanted) return;
         if (host || state == SessionState::Ended) return;
     }
     repeatPass();

@@ -49,6 +49,8 @@ public:
         return static_cast<i32>(size);
     }
 
+    void resumed() override { m_inner->resumed(); }
+
 private:
     bool drop() { return m_c.lossPercent > 0.0f && m_rng.next01() * 100.0f < m_c.lossPercent; }
     // One-way delay (seconds): half the round trip + jitter

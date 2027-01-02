@@ -34,6 +34,9 @@
 // Host migration: the host sends the succession list (itself, clients, disconnected players: index/token/name/address) every second. When the host leaves (Handoff) or
 // is silent for 3 seconds while the match flows (10 seconds in lobby/loading), the first connected one on the list excluding the old host becomes host, and the rest reconnect to its address.
 // The new host spends 1 second receiving other peers' further confirmed ticks (TickRequest/TickFill), appends them, then continues confirming; the old host's slot gets a disconnect Presence.
+// Away (a phone app in the background, setAway): the match waits for that player for setAwayPause seconds, then goes on without them, or with another host if
+// it was the host. Whoever comes back after that, also from a longer hitch or a lost connection, joins the running match again by itself: the state is
+// Connecting, then Running with a snapshot (joinTick), as for anyone who joins late.
 // Direct UDP is only guaranteed on LAN since clients have never connected to each other (Steam/EOS use account ids, so anywhere).
 namespace mealkit::net {
 
@@ -181,6 +184,14 @@ public:
     // Host only: running → lobby (after the results screen). Clients also return to the lobby and everyone's ready is cleared. The next startMatch is a new match
     void returnToLobby() override;
     u32 matchIndex() const override; // number of matches started (the first match is 1)
+    // The program stops for a while: true right before, false right after (Window::setSuspendHandler). Tells the others, who wait for a moment
+    void setAway(bool away);
+    // Host: how long a match waits for a player whose app is in the background (0: not at all, up to 60 s)
+    void setAwayPause(f64 seconds);
+    // For transports that lose their connection for good (a relay): the match or lobby is left behind and the state is Connecting until rejoinWith
+    // gives the new one. False where there is nothing to come back to
+    bool connectionLost();
+    void rejoinWith(std::unique_ptr<Transport> transport, const Address& hostAddress);
     // Call every frame: receive packets, confirm, send.
     void update(f64 now);
     void shutdown();
@@ -241,6 +252,7 @@ public:
     u32 waitingFor() const override;
 
 private:
+    void startRejoin(std::unique_ptr<Transport> transport, std::vector<Address> to);
     struct Impl;
     Impl* m;
 };

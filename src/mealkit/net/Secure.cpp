@@ -133,6 +133,11 @@ public:
         return -1;
     }
 
+    void resumed() override { // the other side may have forgotten the keys meanwhile: new ones with the next packet
+        m_inner->resumed();
+        for (size_t i = m_sessions.size(); i-- > 0;) erase(i);
+    }
+
 private:
     static void wipe(Session& s) {
         crypto_wipe(s.secretKey, sizeof(s.secretKey));

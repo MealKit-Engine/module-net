@@ -1510,3 +1510,238 @@ TEST_CASE(net, seat_by_install) {
     sessions[0].update(now);
     TEST_CHECK(sessions[0].chatLog().size() == before + 16);
 }
+
+// A phone app in the background: the match waits for a moment (setAwayPause), goes on without that player or with another host, and whoever
+// comes back is in the same match again, in their own place
+TEST_CASE(net, away_and_back) {
+    struct Room {
+        Wire wire;
+        f64 now = 1.0;
+        u32 count;
+        bool stopped[4] = {};
+        u32 next[4] = {};
+        u64 sum[4] = {};
+        std::vector<u64> log[4]; // the world after each tick, to compare
+        net::LockstepSession s[4];
+
+        explicit Room(u32 players, f64 pause) : count(players) {
+            wire.inbox.resize(8);
+            for (u32 i = 0; i < count; ++i) {
+                s[i].setAwayPause(pause);
+                s[i].setLocalName("p" + std::to_string(i));
+            }
+            TEST_CHECK(s[0].hostWith(std::make_unique<WireTransport>(wire, 0), count, 3));
+            for (u32 i = 1; i < count; ++i) {
+                net::Address host;
+                host.userId = 1;
+                TEST_CHECK(s[i].joinWith(std::make_unique<WireTransport>(wire, i), host));
+                run(0.6);
+            }
+            TEST_CHECK(s[0].lobbyPlayerCount() == count);
+            start(0);
+        }
+        void start(u32 host) {
+            s[host].startMatch(5, 0);
+            run(2.5); // the succession list goes round every second
+            for (u32 i = 0; i < count; ++i) TEST_CHECK(s[i].state() == net::SessionState::Running && next[i] > 50);
+        }
+        void step(u32 i) {
+            s[i].update(now);
+            if (s[i].state() != net::SessionState::Running) {
+                next[i] = 0;
+                sum[i] = 0;
+                log[i].clear();
+                return;
+            }
+            std::vector<u8> bytes;
+            if (s[i].takeJoinSnapshot(bytes) && bytes.size() == sizeof(u64)) {
+                std::memcpy(&sum[i], bytes.data(), sizeof(u64));
+                next[i] = s[i].joinTick();
+                log[i].assign(next[i], 0);
+            }
+            for (u32 n = 0; n < (s[i].catchingUp() ? 200u : 1u); ++n) {
+                if (s[i].snapshotWanted()) {
+                    bytes.resize(sizeof(u64));
+                    std::memcpy(bytes.data(), &sum[i], sizeof(u64));
+                    s[i].provideSnapshot(next[i], bytes);
+                }
+                if (!s[i].canExecute(next[i])) break;
+                const u32 t = next[i]++;
+                for (u32 p = 0; p < s[i].playerCount(); ++p) sum[i] = sum[i] * 31 + s[i].inputs(t).players[p].bytes[0] + 1;
+                s[i].tickExecuted(t, sum[i]);
+                log[i].push_back(sum[i]);
+                net::PlayerInput in;
+                in.bytes[0] = static_cast<u8>(t * 3 + s[i].localPlayer());
+                s[i].submitLocalInput(t + s[i].inputDelay(), in);
+            }
+        }
+        void run(f64 seconds) {
+            for (const f64 end = now + seconds; now < end; now += 1.0 / 30.0)
+                for (u32 i = 0; i < count; ++i)
+                    if (!stopped[i]) step(i);
+        }
+        void leave(u32 i, bool notice = true) {
+            if (notice) s[i].setAway(true);
+            stopped[i] = true;
+        }
+        void back(u32 i, bool notice = true) {
+            stopped[i] = false;
+            if (notice) s[i].setAway(false);
+        }
+        // Everyone plays one and the same match, each in the place they had, with one host
+        void together(u32 host, bool sameMatch = true) {
+            const u32 before = next[host];
+            run(1.0);
+            TEST_CHECK(next[host] >= before + 20);
+            for (u32 i = 0; i < count; ++i) {
+                TEST_CHECK(s[i].state() == net::SessionState::Running && s[i].isHost() == (i == host));
+                TEST_CHECK(s[i].localPlayer() == i && !s[i].desynced() && s[i].connectedMask() == (1u << count) - 1u);
+                const u32 both = std::min(next[i], next[host]);
+                TEST_CHECK(both + 10 > next[host] && both > 0 && log[i][both - 1] == log[host][both - 1]);
+                TEST_CHECK(!sameMatch || !s[i].catchingUp());
+            }
+        }
+    };
+    { // a glance at a message: the match waits, and goes on where it was
+        Room r(3, 5.0);
+        r.leave(1);
+        r.run(0.5);
+        const u32 at = r.next[2];
+        r.run(2.5);
+        TEST_CHECK(r.next[2] == at && (r.s[2].waitingFor() & 2u) && (r.s[0].waitingFor() & 2u));
+        r.back(1);
+        r.run(0.3);
+        TEST_CHECK(r.next[2] > at && r.s[1].joinTick() == 0);
+        r.together(0);
+    }
+    for (const f64 away : {7.0, 30.0, 200.0}) { // longer: the others go on after the pause, and the player comes in again
+        Room r(3, 5.0);
+        r.leave(1);
+        r.run(4.5);
+        const u32 at = r.next[2];
+        r.run(1.0);
+        TEST_CHECK(r.next[2] > at && r.s[0].connectedMask() == 5u);
+        r.run(away - 5.5);
+        r.back(1);
+        r.run(1.0);
+        TEST_CHECK(r.s[1].joinTick() > at);
+        r.together(0);
+        r.leave(1); // and once more
+        r.run(away);
+        r.back(1);
+        r.run(1.0);
+        r.together(0);
+    }
+    { // the host, for a moment: nobody takes over
+        Room r(3, 5.0);
+        r.leave(0);
+        r.run(4.0);
+        TEST_CHECK(r.s[1].waitingFor() & 1u);
+        r.back(0);
+        r.run(0.3);
+        r.together(0);
+        TEST_CHECK(r.s[1].hostMigrations() == 0);
+    }
+    for (const f64 away : {5.5, 30.0, 200.0}) { // the host, for longer: the next one takes over, and the old host comes back as a player
+        for (const f64 pause : {5.0, 0.0}) {
+            Room r(3, pause);
+            const u32 at = r.next[1];
+            r.leave(0);
+            r.run(away);
+            TEST_CHECK(pause > 0.0 ? r.next[1] >= at : r.next[1] > at + 100);
+            r.back(0);
+            r.run(3.0);
+            r.together(1);
+            TEST_CHECK(r.s[1].hostMigrations() == 1 && r.s[2].hostMigrations() == 1);
+        }
+    }
+    { // two players: the one who stays plays on alone, and the host comes back to them
+        Room r(2, 5.0);
+        r.leave(0);
+        r.run(20.0);
+        TEST_CHECK(r.s[1].isHost());
+        r.back(0);
+        r.run(3.0);
+        r.together(1);
+    }
+    { // no pause at all
+        Room r(2, 0.0);
+        r.leave(1);
+        r.run(0.5);
+        const u32 at = r.next[0];
+        r.run(1.0);
+        TEST_CHECK(r.next[0] > at + 20);
+        r.back(1);
+        r.run(1.0);
+        r.together(0);
+    }
+    for (const u32 who : {0u, 1u}) { // nobody said anything (a hidden browser tab, a program that hung)
+        Room r(3, 5.0);
+        r.leave(who, false);
+        r.run(20.0);
+        r.back(who, false);
+        r.run(3.0);
+        r.together(who == 0 ? 1 : 0);
+    }
+    { // the host leaves while another player is away: that player finds the new host, and doesn't play on alone
+        Room r(4, 5.0);
+        r.leave(1);
+        r.run(8.0);
+        r.leave(0);
+        r.run(12.0);
+        TEST_CHECK(r.s[2].isHost() && r.s[3].state() == net::SessionState::Running);
+        r.back(1);
+        r.run(8.0);
+        TEST_CHECK(r.s[1].state() == net::SessionState::Running && !r.s[1].isHost());
+        r.back(0);
+        r.run(4.0);
+        r.together(2);
+    }
+    { // the match ends and the next one starts meanwhile
+        Room r(3, 5.0);
+        r.leave(1);
+        r.run(8.0);
+        r.s[0].returnToLobby();
+        r.run(1.0);
+        TEST_CHECK(r.s[0].lobbyPlayerCount() == 2);
+        r.back(1);
+        r.run(2.0);
+        TEST_CHECK(r.s[1].state() == net::SessionState::Lobby && r.s[0].lobbyPlayerCount() == 3);
+        r.start(0);
+        r.together(0);
+        // away in the lobby: in again although the match has started
+        r.s[0].returnToLobby();
+        r.run(1.0);
+        r.leave(2);
+        r.run(15.0);
+        TEST_CHECK(r.s[0].lobbyPlayerCount() == 2);
+        r.s[0].startMatch(6, 0);
+        r.run(3.0);
+        r.back(2);
+        r.run(2.0);
+        r.together(0);
+    }
+    { // a relay connection that is gone: in again under another address
+        Room r(3, 5.0);
+        r.leave(1);
+        r.run(8.0);
+        r.back(1);
+        TEST_CHECK(r.s[1].connectionLost() && r.s[1].state() == net::SessionState::Connecting);
+        r.run(2.0);
+        net::Address old; // the relay still names an owner nobody is behind
+        old.userId = 7;
+        r.s[1].rejoinWith(std::make_unique<WireTransport>(r.wire, 5), old);
+        r.run(3.0);
+        r.together(0);
+    }
+    { // nobody is left: it ends, and says so
+        Room r(2, 5.0);
+        r.leave(1);
+        r.run(8.0);
+        r.leave(0);
+        r.back(1);
+        TEST_CHECK(r.s[1].connectionLost());
+        r.run(16.0);
+        TEST_CHECK(r.s[1].state() == net::SessionState::Ended && std::string(r.s[1].endReason()) == "Connection to the host was lost");
+    }
+}
