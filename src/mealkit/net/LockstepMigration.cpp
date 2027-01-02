@@ -1,4 +1,5 @@
 // LockstepSession::Impl, part of module-net Lockstep (LockstepImpl.h). Host migration: choosing the successor, handing over, filling missing ticks.
+// And players who are away for a while.
 #include "LockstepImpl.h"
 
 namespace mealkit::net {
@@ -19,6 +20,12 @@ void LockstepSession::Impl::migrate(const char* why) {
         end("Connection to the host was lost");
         return;
     }
+    if (absentUntil > 0.0) // I was away: if there are others, they have a host by now, and it isn't me
+        for (const Successor& e : successors)
+            if (e.connected && e.guest == 0 && e.player != hostPlayer && e.player != localPlayer) {
+                wantRejoin(e.address);
+                return;
+            }
     if (state == SessionState::Lobby) takeSeat();
     u64 oldToken = 0;
     for (const Successor& e : successors)
@@ -243,6 +250,89 @@ void LockstepSession::Impl::sendTickFill(u32 from) {
     }
     w.data[countAt] = count;
     send(peers[0].address, w);
+}
+
+// ---------------- Away and back: a phone app in the background, and coming into the match again when it went on meanwhile ----------------
+
+void LockstepSession::Impl::noteAbsence() {
+    const f64 gap = lastUpdate >= 0.0 ? now - lastUpdate : 0.0;
+    lastUpdate = now;
+    if (gap > kUpdateGap) {
+        for (Peer& p : peers) {
+            p.lastRecv += gap;
+            if (p.awayUntil > 0.0) p.awayUntil += gap;
+        }
+        lastBundle += gap;
+        lastFinalize += gap;
+    }
+    if ((gap > kAbsence || returned) && (state == SessionState::Running || state == SessionState::Lobby)) {
+        absentUntil = now + kTimeout + 2.0;
+        absentAt = toMs(now);
+    }
+    returned = false;
+    if (absentUntil > 0.0 && now > absentUntil) absentUntil = 0.0;
+}
+
+void LockstepSession::Impl::sendAway() {
+    if (offline || replay || dedicated || state != SessionState::Running) return;
+    Writer w;
+    if (host && awayPause <= 0.0) { // nobody waits: the next one takes over at once
+        sendSuccession();
+        header(w, Packet::Handoff);
+    } else {
+        header(w, Packet::Away);
+        w.put(matchByte());
+        w.put(toMs(now));
+        w.put(static_cast<f32>(awayPause));
+    }
+    for (u32 i = 0; i < 3; ++i) // nothing is sent again later: the program stops now
+        for (const Peer& p : peers) send(p.address, w);
+}
+
+void LockstepSession::Impl::awayReceive(Peer& p, Reader& r) {
+    if (r.get<u8>() != matchByte() || state != SessionState::Running) return;
+    const u32 time = r.get<u32>();
+    const f32 seconds = r.get<f32>();
+    if (!r.ok || time <= p.awayTime || !(seconds >= 0.0f)) return; // the same notice again
+    p.awayTime = time;
+    const f64 pause = host ? awayPause : std::min<f64>(seconds, kMaxAwayPause); // the host's setting counts
+    MEALKIT_INFO("Player %u left the app: waiting up to %.1f s", host ? p.playerId : hostPlayer, pause);
+    p.awayUntil = now + std::max(pause, 0.001);
+}
+
+void LockstepSession::Impl::heardFrom(Peer& p, u32 time) {
+    if (p.awayUntil == 0.0 || time <= p.awayTime) return;
+    p.awayUntil = 0.0;
+    MEALKIT_INFO("Player %u is back", host ? p.playerId : hostPlayer);
+}
+
+void LockstepSession::Impl::wantRejoin(const Address& first) {
+    rejoinTo.assign(1, first);
+    const auto add = [&](const Address& a) {
+        if (!(a == Address{}) && std::find(rejoinTo.begin(), rejoinTo.end(), a) == rejoinTo.end()) rejoinTo.push_back(a);
+    };
+    if (host) {
+        for (const Peer& p : peers) add(p.address);
+    } else {
+        for (const Successor& e : successors)
+            if (e.connected && e.guest == 0 && e.player != localPlayer) add(e.address);
+    }
+    rejoinWanted = true;
+}
+
+void LockstepSession::Impl::sendDropped(const Address& to, u32 echo) {
+    Writer w;
+    header(w, Packet::Dropped);
+    w.put(echo);
+    send(to, w);
+}
+
+void LockstepSession::Impl::sendMoved(const Address& to) {
+    if (state != SessionState::Running && state != SessionState::Lobby) return;
+    Writer w;
+    header(w, Packet::Moved);
+    w.put(host ? localPlayer : hostPlayer);
+    send(to, w);
 }
 
 } // namespace mealkit::net

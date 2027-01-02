@@ -629,6 +629,7 @@ u32 LockstepSession::matchIndex() const { return m->matchIndex; }
 void LockstepSession::update(f64 now) {
     MEALKIT_ZONE("Network");
     m->now = now;
+    m->noteAbsence();
     if (m->offline) {
         m->rebuildMembers();
         return;
@@ -646,10 +647,19 @@ void LockstepSession::update(f64 now) {
         if (m->host) m->hostReceive(from, r, type);
         else m->clientReceive(from, r, type);
         if (m->state == SessionState::Ended) return;
+        if (m->rejoinWanted) break;
     }
 
-    if (m->host) m->hostUpdate();
-    else m->clientUpdate();
+    if (!m->rejoinWanted) {
+        if (m->host) m->hostUpdate();
+        else m->clientUpdate();
+    }
+    if (m->rejoinWanted) {
+        std::unique_ptr<Transport> transport = std::move(m->transport);
+        std::vector<Address> to = std::move(m->rejoinTo);
+        startRejoin(std::move(transport), std::move(to));
+        return;
+    }
     m->flushVoice(); // after the match's own packets
 
     const f64 window = now - m->statsWindowStart;
@@ -682,35 +692,98 @@ void LockstepSession::shutdown() {
     }
 }
 
+// A new session state for the same person: settings, name and who plays here stay, rooms and matches don't
+LockstepSession::Impl* LockstepSession::Impl::renewed() const {
+    Impl* fresh = new Impl();
+    fresh->contentHash = contentHash;
+    fresh->acceptOtherBuilds = acceptOtherBuilds;
+    fresh->conditions = conditions;
+    fresh->encrypt = encrypt;
+    fresh->roomSecret = roomSecret;
+    std::copy(std::begin(contentParts), std::end(contentParts), std::begin(fresh->contentParts));
+    fresh->packs = packs;
+    fresh->simVersion = simVersion;
+    fresh->gameVersion = gameVersion;
+    fresh->autoDelay = autoDelay;
+    fresh->awayPause = awayPause;
+    fresh->localName = localName;
+    fresh->localLoadout = localLoadout;
+    fresh->guests = guests; // the same people on this PC, without places
+    for (Guest& g : fresh->guests) g.player = session::kNoPlayer;
+    fresh->localToken = localToken; // same person: rejoining gets the old slot
+    fresh->installId = installId;
+    fresh->userId = userId;
+    return fresh;
+}
+
 void LockstepSession::reset() {
     shutdown();
-    Impl* fresh = new Impl();
-    fresh->contentHash = m->contentHash;
-    fresh->acceptOtherBuilds = m->acceptOtherBuilds;
-    fresh->conditions = m->conditions;
-    fresh->encrypt = m->encrypt;
-    fresh->roomSecret = m->roomSecret;
-    std::copy(std::begin(m->contentParts), std::end(m->contentParts), std::begin(fresh->contentParts));
-    fresh->packs = m->packs;
-    fresh->simVersion = m->simVersion;
-    fresh->gameVersion = m->gameVersion;
-    fresh->autoDelay = m->autoDelay;
-    fresh->localName = m->localName;
-    fresh->localLoadout = m->localLoadout;
-    fresh->guests = m->guests; // the same people on this PC, without places
-    for (Guest& g : fresh->guests) g.player = session::kNoPlayer;
-    fresh->localToken = m->localToken; // same person: rejoining gets the old slot
-    fresh->installId = m->installId;
-    fresh->userId = m->userId;
+    Impl* fresh = m->renewed();
     delete m;
     m = fresh;
 }
 
+void LockstepSession::startRejoin(std::unique_ptr<Transport> transport, std::vector<Address> to) {
+    Impl* fresh = m->renewed();
+    fresh->transport = std::move(transport);
+    fresh->netStarted = m->netStarted;
+    fresh->port = m->port;
+    fresh->localInput = m->localInput;
+    fresh->sameInputOnly = m->sameInputOnly;
+    fresh->crossplay = m->crossplay;
+    fresh->voiceHandler = std::move(m->voiceHandler);
+    fresh->chatLog = std::move(m->chatLog);
+    fresh->chatSerial = m->chatSerial;
+    fresh->stats = m->stats;
+    fresh->voiceSent = m->voiceSent;
+    fresh->voiceRecv = m->voiceRecv;
+    fresh->statsWindowStart = fresh->now = fresh->lastUpdate = fresh->lastBundle = fresh->rejoinStart = fresh->rejoinTried = m->now;
+    fresh->rejoins = static_cast<u8>(m->rejoins == 255 ? 1 : m->rejoins + 1);
+    fresh->rejoinTo = std::move(to);
+    fresh->peers.resize(1);
+    fresh->peers[0].address = fresh->rejoinTo[0];
+    fresh->peers[0].lastRecv = m->now;
+    fresh->state = SessionState::Connecting;
+    delete m;
+    m = fresh;
+}
 
+bool LockstepSession::connectionLost() {
+    if (m->offline || m->replay || m->dedicated || (m->state != SessionState::Running && m->state != SessionState::Lobby)) return false;
+    const Peer* other = m->peers.empty() ? nullptr : &m->peers[0];
+    if (!other) return false;
+    m->wantRejoin(other->address);
+    std::vector<Address> to = std::move(m->rejoinTo);
+    startRejoin(nullptr, std::move(to));
+    return true;
+}
 
+void LockstepSession::rejoinWith(std::unique_ptr<Transport> transport, const Address& hostAddress) {
+    if (m->state != SessionState::Connecting || m->rejoinTo.empty() || !transport) return;
+    m->transport = withConditions(std::move(transport), m->conditions);
+    std::vector<Address>& to = m->rejoinTo; // the one given first, then those known from before
+    to.erase(std::remove(to.begin(), to.end(), hostAddress), to.end());
+    to.insert(to.begin(), hostAddress);
+    m->rejoinAt = 0;
+    m->rejoinTried = m->now;
+    m->peers[0].address = hostAddress;
+    m->peers[0].lastRecv = m->now;
+    m->peers[0].lastControlSend = -1.0;
+}
 
+void LockstepSession::setAwayPause(f64 seconds) { m->awayPause = std::clamp(seconds, 0.0, kMaxAwayPause); }
 
-
+void LockstepSession::setAway(bool away) {
+    if (m->awayNow == away) return;
+    m->awayNow = away;
+    if (away) {
+        m->sendAway();
+        return;
+    }
+    if (m->transport) m->transport->resumed();
+    if (m->state == SessionState::Running || m->state == SessionState::Lobby) m->returned = true; // some systems' clocks stop meanwhile: the gap may look short
+    for (Peer& p : m->peers) p.lastSend = -1.0; // they hear from me at once
+}
 
 SessionState LockstepSession::state() const { return m->state; }
 const char* LockstepSession::endReason() const { return m->endReason.c_str(); }

@@ -73,6 +73,11 @@ inline bool sameSimulationGroup(const std::string& group, const std::string& pla
     return (browser(group, platform) && linuxClang(myGroup, myPlatform)) ||
            (linuxClang(group, platform) && browser(myGroup, myPlatform));
 }
+// Away and back (docs/DECISIONS.md 2027-01-02)
+inline constexpr f64 kAbsence = 2.5;            // no update for this long: the others may have gone on without me
+inline constexpr f64 kRejoinTry = 1.0;          // coming back: time for one address to answer before the next one is asked
+inline constexpr f64 kRejoinGiveUp = 15.0;
+inline constexpr f64 kMaxAwayPause = 60.0;
 inline constexpr u32 kUnknownSeq = 0xFFFFFFFFu; // new host: this peer's command/chat numbers aren't known yet (start from the first received)
 
 enum class Packet : u8 {
@@ -96,6 +101,9 @@ enum class Packet : u8 {
     Voice,       // voice chat packet, opaque to the session: [slot u8][...]. Client → host (slot ignored), host → client (slot = speaker). Never touches the match
     VoiceMute,   // host → client: "you are muted in voice chat", repeated every second while it holds; no packet for 3.5 s means unmuted
     HostPass,    // host → client, lobby: another player is the host from now on. A succession list with the new host first and the old one second
+    Away,        // client → host, host → client: my app goes to the background [match][time ms][seconds the match waits for a host, f32]. Over with the first input or bundle sent later
+    Dropped,     // host → someone whose inputs arrive but who isn't in the room any more: [time ms of that input]. They come in again
+    Moved,       // client or new host → a host that was away and has been replaced: [player who is the host]
 };
 using Reject = RejectReason;
 
@@ -261,6 +269,9 @@ struct Peer {
     f64 chatCreditAt = 0.0;
     u64 token = 0;              // host: seatKey of this client's session token (finds the same slot on reconnect)
     u64 install = 0;            // host: this client's install id (kickPlayer)
+    u8 rejoins = 0;             // host: how often this client came in again by itself (its number in ConnectRequest)
+    f64 awayUntil = 0.0;        // the match waits for this peer until then (0: not away)
+    u32 awayTime = 0;           // the peer's time when it left
     u64 person = 0;             // host: LobbyMember::person
     // Host, late join: receiving the snapshot (late && !started) or catching up on confirmed ticks (catchUp)
     bool late = false;
@@ -468,6 +479,18 @@ struct LockstepSession::Impl {
     std::vector<Address> passTargets;
     f64 passStart = 0.0, passSent = 0.0;
 
+    // Away and back
+    f64 awayPause = 5.0;                // setAwayPause
+    f64 absentUntil = 0.0;              // after an absence: until the host answers I don't take over, and may learn that I was replaced (0: no)
+    u32 absentAt = 0;                   // my time when I came back
+    u8 rejoins = 0;
+    std::vector<Address> rejoinTo;      // who may be the host now. Not empty while coming in again (Connecting)
+    u32 rejoinAt = 0;
+    f64 rejoinTried = 0.0, rejoinStart = 0.0;
+    bool rejoinWanted = false;          // LockstepSession::update starts over with rejoinTo
+    bool returned = false;              // setAway(false), for the next update
+    bool awayNow = false;               // between setAway(true) and setAway(false)
+
     HashEntry hashes[kTickWindow];
     u32 latestHashTick = kNoTick;
     u64 latestHash = 0;
@@ -608,6 +631,20 @@ struct LockstepSession::Impl {
 
     // Ticks all catching-up players received are dropped. If nobody is catching up, stop keeping them
     void trimJoinLog(bool needed);
+
+    // ---------------- Away and back (LockstepMigration.cpp) ----------------
+
+    // update: time in which I didn't run isn't the others' silence
+    void noteAbsence();
+    void sendAway();
+    Impl* renewed() const;
+    void awayReceive(Peer& p, Reader& r);
+    // An input or bundle the peer sent at this time: back, if it left before that
+    void heardFrom(Peer& p, u32 time);
+    // The others may go on without me: come in again, first asking `first`
+    void wantRejoin(const Address& first);
+    void sendDropped(const Address& to, u32 echo);
+    void sendMoved(const Address& to);
 
     // ---------------- Client ----------------
 

@@ -415,6 +415,10 @@ void LockstepSession::Impl::hostReceive(const Address& from, Reader& r, Packet t
         sendReject(from, Reject::Kicked);
         return;
     }
+    if (!peer && (type == Packet::Bundle || type == Packet::Lobby || type == Packet::Roster || type == Packet::Succession)) { // the host before me, back from the background
+        sendMoved(from);
+        return;
+    }
 
     switch (type) {
     case Packet::ConnectRequest: {
@@ -441,7 +445,13 @@ void LockstepSession::Impl::hostReceive(const Address& from, Reader& r, Packet t
             g.loadout.resize(std::min<u32>(r.get<u8>(), kMaxLoadoutBytes));
             r.bytes(g.loadout.data(), static_cast<u32>(g.loadout.size()));
         }
+        const u8 rejoin = r.remaining() > 0 ? r.get<u8>() : u8{0};
         if (!r.ok) return;
+        // Was away and starts over, but I still have the old connection: as if it had left before
+        if (peer && state == SessionState::Running && static_cast<i8>(static_cast<u8>(rejoin - peer->rejoins)) > 0) {
+            dropPeer(static_cast<size_t>(peer - peers.data()), "comes in again");
+            peer = nullptr;
+        }
         if (!peer && isKicked(from, token, install)) {
             sendReject(from, Reject::Kicked);
             return;
@@ -497,6 +507,7 @@ void LockstepSession::Impl::hostReceive(const Address& from, Reader& r, Packet t
             MEALKIT_INFO("Player joined from %s (%u/%u)", from.toString().c_str(), seatCount(), maxPlayers);
         }
         peer->install = install;
+        peer->rejoins = rejoin;
         peer->person = personOf(from.userId, install);
         rttSample(*peer, hostEcho);
         if (state == SessionState::Lobby) { // new values every lobby signal
@@ -510,11 +521,19 @@ void LockstepSession::Impl::hostReceive(const Address& from, Reader& r, Packet t
         break;
     }
     case Packet::Input: {
-        if (!peer || state != SessionState::Running) return;
+        if (!peer) { // was away for longer than the match waited
+            r.get<u8>();
+            r.get<u32>();
+            const u32 echo = r.get<u32>();
+            if (r.ok && (state == SessionState::Running || state == SessionState::Lobby)) sendDropped(from, echo);
+            return;
+        }
+        if (state != SessionState::Running) return;
         if (r.get<u8>() != matchByte()) return; // late packet from the previous match
         peer->started = true;
         const u32 bundleNext = r.get<u32>();
         const u32 echo = r.get<u32>();
+        if (r.ok) heardFrom(*peer, echo);
         const u32 hashTick = r.get<u32>();
         const u64 hash = r.get<u64>();
         const u32 hostEcho = r.get<u32>();
@@ -654,6 +673,19 @@ void LockstepSession::Impl::hostReceive(const Address& from, Reader& r, Packet t
         }
         break;
     }
+    case Packet::Away:
+        if (peer) awayReceive(*peer, r);
+        break;
+    case Packet::Moved: { // only a host that was away believes it: anyone in the room can say so
+        const u8 player = r.get<u8>();
+        if (!r.ok || !peer || absentUntil == 0.0) return;
+        Address to = from;
+        for (const Peer& p : peers)
+            if (p.playerId == player) to = p.address;
+        MEALKIT_WARN("Player %u is the host since I was away: coming in again", player);
+        wantRejoin(to);
+        break;
+    }
     case Packet::Disconnect: {
         if (!peer) return;
         if (state == SessionState::Running) {
@@ -741,7 +773,7 @@ void LockstepSession::Impl::hostUpdate() {
         waitMask = needMask(finalNext) & ~(s.tick == finalNext ? s.mask : 0u);
     }
     for (size_t i = 0; i < peers.size();) {
-        if (now - peers[i].lastRecv > kTimeout) dropPeer(i, "timed out");
+        if (peers[i].awayUntil > 0.0 ? now > peers[i].awayUntil : now - peers[i].lastRecv > kTimeout) dropPeer(i, peers[i].awayUntil > 0.0 ? "left the app" : "timed out");
         else ++i;
     }
     bool logNeeded = false;
